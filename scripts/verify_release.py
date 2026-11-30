@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify that a release version matches PLUGIN_VERSION in the source.
 
-Usage: python scripts/verify_release.py --version 0.1.0
+Usage: python scripts/verify_release.py --version 0.1.1
 Exits non-zero when the versions disagree.
 """
 
