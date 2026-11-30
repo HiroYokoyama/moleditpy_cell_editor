@@ -1,0 +1,126 @@
+"""Conversion between the host's RDKit molecule and the editor model.
+
+The cell travels on the molecule as the ``moleditpy_cell`` string property:
+compact JSON with the lattice rows in Angstrom, a zero origin and full
+periodicity, the convention shared with the other MoleditPy cell tools.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Optional
+
+import numpy as np
+from rdkit import Chem
+
+from . import geometry
+from .model import EditorModel
+
+CELL_PROPERTY = "moleditpy_cell"
+
+_BOND_ORDERS = {
+    Chem.BondType.SINGLE: 1,
+    Chem.BondType.DOUBLE: 2,
+    Chem.BondType.TRIPLE: 3,
+    Chem.BondType.AROMATIC: 1,
+}
+_BOND_TYPES = {1: Chem.BondType.SINGLE, 2: Chem.BondType.DOUBLE, 3: Chem.BondType.TRIPLE}
+
+
+def cell_property_value(cell) -> str:
+    lattice = np.round(np.asarray(cell, dtype=float), 8)
+    payload = {
+        "lattice": lattice.tolist(),
+        "origin": [0, 0, 0],
+        "pbc": [True, True, True],
+    }
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def cell_from_property(mol) -> Optional[np.ndarray]:
+    if mol is None or not mol.HasProp(CELL_PROPERTY):
+        return None
+    try:
+        payload = json.loads(mol.GetProp(CELL_PROPERTY))
+        lattice = np.asarray(payload["lattice"], dtype=float)
+    except (ValueError, KeyError, TypeError):
+        return None
+    if lattice.shape != (3, 3) or not np.isfinite(lattice).all():
+        return None
+    if abs(float(np.linalg.det(lattice))) < 1e-9:
+        return None
+    return lattice
+
+
+def model_from_mol(mol) -> EditorModel:
+    elements: list[str] = []
+    positions: list[list[float]] = []
+    conformer = mol.GetConformer() if mol.GetNumConformers() else None
+    for index, atom in enumerate(mol.GetAtoms()):
+        elements.append(atom.GetSymbol())
+        if conformer is not None:
+            point = conformer.GetAtomPosition(index)
+            positions.append([point.x, point.y, point.z])
+        else:
+            positions.append([0.0, 0.0, 0.0])
+    bonds = [
+        (bond.GetBeginAtomIdx(), bond.GetEndAtomIdx(), _BOND_ORDERS.get(bond.GetBondType(), 1))
+        for bond in mol.GetBonds()
+    ]
+    model = EditorModel(elements=elements, positions=positions, bonds=bonds, name="structure")
+    cell = cell_from_property(mol)
+    if cell is not None:
+        model.cell = cell
+    elif len(model):
+        radii = np.array([geometry.vdw_radius(e) for e in model.elements])
+        params = geometry.autofit_cell_params(model.positions, radii, None)
+        model.cell = geometry.cellpar_to_cell(
+            (params["a"], params["b"], params["c"]),
+            (params["alpha"], params["beta"], params["gamma"]),
+        )
+        model.shift_into_cell()
+    return model
+
+
+def mol_from_model(model: EditorModel, source_mol=None):
+    """Build the molecule handed back to the host: the full generated cell.
+
+    When nothing structural changed (P 1, same atoms in the same order with
+    the same bonds), the source molecule is cloned so its charges and other
+    properties survive; only the coordinates and the cell property move.
+    """
+    display = model.generated()
+    if source_mol is not None and model.space_group == 1:
+        source_bonds = sorted(
+            (min(b.GetBeginAtomIdx(), b.GetEndAtomIdx()), max(b.GetBeginAtomIdx(), b.GetEndAtomIdx()), _BOND_ORDERS.get(b.GetBondType(), 1))
+            for b in source_mol.GetBonds()
+        )
+        if (
+            display.elements == [atom.GetSymbol() for atom in source_mol.GetAtoms()]
+            and sorted(model.bonds) == source_bonds
+        ):
+            mol = Chem.Mol(source_mol)
+            conformer = Chem.Conformer(len(display.elements))
+            for index, point in enumerate(display.cart):
+                conformer.SetAtomPosition(index, Chem.rdGeometry.Point3D(*map(float, point)))
+            mol.RemoveAllConformers()
+            mol.AddConformer(conformer, assignId=True)
+            mol.SetProp(CELL_PROPERTY, cell_property_value(model.cell))
+            return mol
+
+    editable = Chem.RWMol()
+    for element in display.elements:
+        editable.AddAtom(Chem.Atom(geometry.atomic_number(element)))
+    conformer = Chem.Conformer(len(display.elements))
+    for index, point in enumerate(display.cart):
+        conformer.SetAtomPosition(index, Chem.rdGeometry.Point3D(*map(float, point)))
+    editable.AddConformer(conformer, assignId=True)
+    for i, j, order in model.display_bonds(display):
+        editable.AddBond(int(i), int(j), _BOND_TYPES.get(int(order), Chem.BondType.SINGLE))
+    mol = editable.GetMol()
+    try:
+        Chem.SanitizeMol(mol)
+    except Exception:
+        pass
+    mol.SetProp(CELL_PROPERTY, cell_property_value(model.cell))
+    return mol

@@ -1,0 +1,1527 @@
+"""Main window of the Cell Editor plugin.
+
+Left: the tabbed control panel (Main / Edit / Structure Control / View).
+Right: an embedded PyVista view of the generated full cell.  Atoms can be
+dragged in the view: the drag moves the asymmetric-unit source atom (a
+whole multi-atom selection moves rigidly), updating the scene in place;
+the change is committed as a single undo entry on release and cancelled
+with Esc.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QRadioButton,
+    QSizePolicy,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+from pyvistaqt import QtInteractor
+
+from . import cif_io, elements3d, geometry, host, symmetry
+from .dialogs import DeleteDialog, FitDialog, GroupOperationDialog, GroupPickingDialog
+from .model import DragSession, EditorModel
+from .render import SceneView
+
+_PICK_PIXEL_THRESHOLD = 24.0
+_CLICK_PIXEL_THRESHOLD = 4.0
+
+
+class _DragInteractor(QtInteractor):
+    """QtInteractor forwarding mouse and Escape events to window handlers."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.press_handler = None
+        self.move_handler = None
+        self.release_handler = None
+        self.escape_handler = None
+
+    def mouseDoubleClickEvent(self, event):
+        event.accept()
+
+    def mousePressEvent(self, event):
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self.press_handler is not None
+            and self.press_handler(event)
+        ):
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.move_handler is not None and self.move_handler(event):
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self.release_handler is not None
+            and self.release_handler(event)
+        ):
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if (
+            event.key() == Qt.Key.Key_Escape
+            and self.escape_handler is not None
+            and self.escape_handler()
+        ):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class CellEditorWindow(QMainWindow):
+    _EDIT_TAB_INDEX = 1
+
+    def __init__(self, context=None, parent=None):
+        super().__init__(parent)
+        self.context = context
+        self.model: EditorModel | None = None
+        self._source_mol = None
+        self.picking_callback = None
+        self.show_atom_indices = True
+        self._selection_au: list[int] = []
+        self._op_highlight: int | None = None
+        self._current_display = None
+        self._edit_selected_idx: int | None = None
+        self._camera_state = None
+        self._drag_session: DragSession | None = None
+        self._drag_plane_point: np.ndarray | None = None
+        self._drag_plane_normal: np.ndarray | None = None
+        self._drag_start: np.ndarray | None = None
+        self._drag_press_xy: tuple[float, float] | None = None
+        self._drag_atom: int | None = None
+        self._drag_moved = False
+        self._saved_style = None
+        self._pending_pick = None
+
+        self.setWindowTitle("Cell Editor")
+        self.setGeometry(100, 100, 1200, 800)
+        self._build_ui()
+        self.scene = SceneView(self.plotter)
+
+        mol = None
+        if context is not None:
+            try:
+                mol = context.current_molecule
+            except Exception:
+                mol = None
+        if mol is not None:
+            self.set_model(host.model_from_mol(mol), source_mol=mol)
+        else:
+            self.set_model(EditorModel(name="structure"))
+
+    # ======================================================================
+    # UI construction
+    # ======================================================================
+
+    def _build_ui(self) -> None:
+        main_widget = QWidget()
+        self.setCentralWidget(main_widget)
+        main_layout = QHBoxLayout(main_widget)
+
+        control_panel = QWidget()
+        control_layout = QVBoxLayout(control_panel)
+        control_panel.setMaximumWidth(380)
+        control_panel.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        control_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        control_layout.setSpacing(6)
+
+        self.control_tabs = QTabWidget()
+        control_layout.addWidget(self.control_tabs)
+        self.main_tab = self._new_tab("Main")
+        self.edit_tab = self._new_tab("Edit")
+        self.group_tab = self._new_tab("Structure Control")
+        self.view_tab = self._new_tab("View")
+        self._build_main_tab()
+        self._build_edit_tab()
+        self._build_structure_tab()
+        self._build_view_tab()
+        self.control_tabs.currentChanged.connect(self._on_tab_changed)
+
+        self.info_label = QLabel("")
+        self.info_label.setWordWrap(True)
+        control_layout.addWidget(self.info_label)
+
+        QShortcut(QKeySequence.StandardKey.Undo, self, self.undo)
+        QShortcut(QKeySequence.StandardKey.Redo, self, self.redo)
+        main_layout.addWidget(control_panel)
+
+        self.plotter = _DragInteractor(main_widget)
+        self.plotter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.plotter.press_handler = self._press_event
+        self.plotter.move_handler = self._move_event
+        self.plotter.release_handler = self._release_event
+        self.plotter.escape_handler = self._escape_event
+        main_layout.addWidget(self.plotter)
+        self.plotter.set_background("#919191")
+        self.plotter.add_axes()
+        self.plotter.enable_parallel_projection()
+
+    def _new_tab(self, title: str) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        layout.setSpacing(6)
+        tab.layout_ = layout
+        self.control_tabs.addTab(tab, title)
+        return tab
+
+    def _build_main_tab(self) -> None:
+        lay = self.main_tab.layout_
+
+        lay.addWidget(QLabel("=== File Operations ==="))
+        self.new_button = QPushButton("New Empty Structure")
+        self.new_button.clicked.connect(self.new_empty_structure)
+        lay.addWidget(self.new_button)
+        self.load_button = QPushButton("Load File (.cif)")
+        self.load_button.clicked.connect(self.load_file)
+        lay.addWidget(self.load_button)
+        self.save_button = QPushButton("Save as CIF")
+        self.save_button.clicked.connect(self.save_cif_file)
+        lay.addWidget(self.save_button)
+        self.apply_host_button = QPushButton("Apply to MoleditPy")
+        self.apply_host_button.clicked.connect(self.apply_to_host)
+        lay.addWidget(self.apply_host_button)
+
+        undo_row = QHBoxLayout()
+        self.undo_button = QPushButton("Undo (Ctrl+Z)")
+        self.undo_button.clicked.connect(self.undo)
+        self.redo_button = QPushButton("Redo (Ctrl+Y)")
+        self.redo_button.clicked.connect(self.redo)
+        undo_row.addWidget(self.undo_button)
+        undo_row.addWidget(self.redo_button)
+        lay.addLayout(undo_row)
+
+        lay.addSpacing(12)
+        lay.addWidget(QLabel("=== Cell Parameters ==="))
+        cell_group = QWidget()
+        grid = QGridLayout(cell_group)
+        self.param_inputs = {}
+        params_info = {
+            "a": (10.0, 0.1, 1000.0, 0.1),
+            "alpha": (90.0, 1.0, 179.0, 1.0),
+            "b": (10.0, 0.1, 1000.0, 0.1),
+            "beta": (90.0, 1.0, 179.0, 1.0),
+            "c": (10.0, 0.1, 1000.0, 0.1),
+            "gamma": (90.0, 1.0, 179.0, 1.0),
+        }
+        row = col = 0
+        for name, (default, lo, hi, step) in params_info.items():
+            from PySide6.QtWidgets import QDoubleSpinBox
+
+            sb = QDoubleSpinBox()
+            sb.setValue(default)
+            sb.setMinimum(lo)
+            sb.setMaximum(hi)
+            sb.setSingleStep(step)
+            sb.setDecimals(3)
+            grid.addWidget(QLabel(f"{name}:"), row, col * 2)
+            grid.addWidget(sb, row, col * 2 + 1)
+            self.param_inputs[name] = sb
+            col += 1
+            if col > 1:
+                col = 0
+                row += 1
+        lay.addWidget(cell_group)
+        for name in ("a", "b", "c"):
+            self.param_inputs[name].valueChanged.connect(lambda _v, n=name: self._on_length_changed(n))
+        for name in ("alpha", "beta", "gamma"):
+            self.param_inputs[name].valueChanged.connect(lambda _v, n=name: self._on_angle_changed(n))
+
+        self.apply_cell_button = QPushButton("Apply Cell Parameters")
+        self.apply_cell_button.clicked.connect(self.apply_cell_parameters)
+        lay.addWidget(self.apply_cell_button)
+        self.optimize_button = QPushButton("Auto-fit Cell Size")
+        self.optimize_button.clicked.connect(self.optimize_cell_size)
+        lay.addWidget(self.optimize_button)
+
+        lay.addSpacing(12)
+        lay.addWidget(QLabel("=== Space Group ==="))
+        self.group_combo = QComboBox()
+        self.group_combo.setEditable(True)
+        for info in symmetry.space_groups():
+            self.group_combo.addItem(f"{info.number}: {info.symbol}", info.number)
+        self.group_combo.setCurrentIndex(0)
+        self.group_combo.activated.connect(self._on_group_activated)
+        lay.addWidget(self.group_combo)
+        self.summary_label = QLabel("")
+        self.summary_label.setWordWrap(True)
+        lay.addWidget(self.summary_label)
+        self.ops_header = QLabel("Symmetry operations: 1")
+        lay.addWidget(self.ops_header)
+        self.ops_list = QListWidget()
+        self.ops_list.setMaximumHeight(110)
+        self.ops_list.currentRowChanged.connect(self._on_op_selected)
+        lay.addWidget(self.ops_list)
+
+        lay.addSpacing(12)
+        lay.addWidget(QLabel("=== Structure Operations ==="))
+        self.shift_button = QPushButton("Shift into Cell")
+        self.shift_button.clicked.connect(self.shift_into_cell)
+        lay.addWidget(self.shift_button)
+        self.rotate_into_button = QPushButton("Rotate into Cell")
+        self.rotate_into_button.clicked.connect(self.rotate_into_cell)
+        lay.addWidget(self.rotate_into_button)
+        self.fit_button = QPushButton("Fit Molecule to Axis")
+        self.fit_button.clicked.connect(self.open_fit_dialog)
+        lay.addWidget(self.fit_button)
+        self.delete_button = QPushButton("Delete Atom(s)")
+        self.delete_button.clicked.connect(self.open_delete_dialog)
+        lay.addWidget(self.delete_button)
+        self.wrap_button = QPushButton("Wrap Atoms into Cell")
+        self.wrap_button.clicked.connect(self.wrap_atoms)
+        lay.addWidget(self.wrap_button)
+        self.complete_button = QPushButton("Complete Molecule")
+        self.complete_button.setToolTip(
+            "Reassemble molecules split by the cell boundary\n"
+            "by unwrapping bonded atoms across periodic images."
+        )
+        self.complete_button.clicked.connect(self.complete_molecule)
+        lay.addWidget(self.complete_button)
+
+        lay.addSpacing(12)
+        lay.addWidget(QLabel("=== Supercell ==="))
+        sc_group = QWidget()
+        sc_grid = QGridLayout(sc_group)
+        self.supercell_spinboxes = {}
+        for i, axis in enumerate(("a", "b", "c")):
+            sb = QSpinBox()
+            sb.setMinimum(1)
+            sb.setMaximum(10)
+            sb.setValue(1)
+            sc_grid.addWidget(QLabel(f"n_{axis}:"), 0, i * 2)
+            sc_grid.addWidget(sb, 0, i * 2 + 1)
+            self.supercell_spinboxes[axis] = sb
+        self.supercell_checkbox = QCheckBox("Show Supercell")
+        self.supercell_checkbox.setChecked(False)
+        sc_grid.addWidget(self.supercell_checkbox, 1, 0, 1, 6)
+        lay.addWidget(sc_group)
+        self.supercell_checkbox.stateChanged.connect(self._on_supercell_changed)
+        for sb in self.supercell_spinboxes.values():
+            sb.valueChanged.connect(self._on_supercell_changed)
+
+    def _build_edit_tab(self) -> None:
+        lay = self.edit_tab.layout_
+        mode_row = QHBoxLayout()
+        self._coord_mode = QButtonGroup()
+        self._coord_xyz_radio = QRadioButton("XYZ (A)")
+        self._coord_abc_radio = QRadioButton("abc (frac)")
+        self._coord_abc_radio.setChecked(True)
+        self._coord_mode.addButton(self._coord_xyz_radio)
+        self._coord_mode.addButton(self._coord_abc_radio)
+        mode_row.addWidget(self._coord_xyz_radio)
+        mode_row.addWidget(self._coord_abc_radio)
+        lay.addLayout(mode_row)
+        self._coord_xyz_radio.toggled.connect(self._refresh_atom_table)
+        self._coord_abc_radio.toggled.connect(self._refresh_atom_table)
+
+        self._atom_table = QTableWidget(0, 5)
+        self._atom_table.setHorizontalHeaderLabels(["#", "Elem", "x/a", "y/b", "z/c"])
+        header = self._atom_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        for col in (2, 3, 4):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
+        self._atom_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._atom_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._atom_table.verticalHeader().setVisible(False)
+        self._atom_table.setMinimumHeight(220)
+        self._atom_table.itemSelectionChanged.connect(self._on_table_row_selected)
+        lay.addWidget(self._atom_table)
+
+        atom_btn_row = QHBoxLayout()
+        self._apply_atom_btn = QPushButton("Apply Row")
+        self._apply_atom_btn.clicked.connect(self._apply_selected_row)
+        self._apply_all_btn = QPushButton("Apply All")
+        self._apply_all_btn.clicked.connect(self._apply_all_rows)
+        self._add_atom_btn = QPushButton("Add Atom")
+        self._add_atom_btn.clicked.connect(self._add_atom_row)
+        self._remove_atom_btn = QPushButton("Remove Row")
+        self._remove_atom_btn.clicked.connect(self._remove_selected_atom)
+        for btn in (self._apply_atom_btn, self._apply_all_btn, self._add_atom_btn, self._remove_atom_btn):
+            atom_btn_row.addWidget(btn)
+        lay.addLayout(atom_btn_row)
+
+        lay.addSpacing(10)
+        lay.addWidget(QLabel("=== Bond Editor ==="))
+        self._detect_bond_btn = QPushButton("Detect Bonds (auto)")
+        self._detect_bond_btn.setToolTip(
+            "Auto-detect bonds using distance cutoffs (mult=1.15).\n"
+            "Overwrites any existing bond data."
+        )
+        self._detect_bond_btn.clicked.connect(self.detect_bonds)
+        lay.addWidget(self._detect_bond_btn)
+
+        bond_group = QWidget()
+        bond_grid = QGridLayout(bond_group)
+        bond_grid.setContentsMargins(0, 0, 0, 0)
+        bond_grid.addWidget(QLabel("Atom 1:"), 0, 0)
+        self._bond_idx1 = QSpinBox()
+        self._bond_idx1.setMinimum(0)
+        self._bond_idx1.setMaximum(9999)
+        bond_grid.addWidget(self._bond_idx1, 0, 1)
+        bond_grid.addWidget(QLabel("Atom 2:"), 0, 2)
+        self._bond_idx2 = QSpinBox()
+        self._bond_idx2.setMinimum(0)
+        self._bond_idx2.setMaximum(9999)
+        bond_grid.addWidget(self._bond_idx2, 0, 3)
+        bond_grid.addWidget(QLabel("Order:"), 1, 0)
+        self._bond_order_combo = QComboBox()
+        self._bond_order_combo.addItems(["None (remove)", "Single", "Double", "Triple"])
+        self._bond_order_combo.setCurrentIndex(1)
+        bond_grid.addWidget(self._bond_order_combo, 1, 1, 1, 3)
+        lay.addWidget(bond_group)
+        self._set_bond_btn = QPushButton("Set Bond")
+        self._set_bond_btn.clicked.connect(self._set_bond)
+        lay.addWidget(self._set_bond_btn)
+
+    def _build_structure_tab(self) -> None:
+        lay = self.group_tab.layout_
+        self.group_control_btn = QPushButton("Open Group Control")
+        self.group_control_btn.clicked.connect(self.open_group_control)
+        lay.addWidget(self.group_control_btn)
+        lay.addSpacing(12)
+        lay.addWidget(QLabel("=== Transform Controls ==="))
+
+        t_group = QWidget()
+        t_layout = QGridLayout(t_group)
+        self.translate_header_label = QLabel("Translation (Fractional):")
+        t_layout.addWidget(self.translate_header_label, 0, 0, 1, 2)
+        self._t_mode = QButtonGroup(t_group)
+        self.translate_abc_radio = QRadioButton("ABC mode")
+        self.translate_xyz_radio = QRadioButton("XYZ mode")
+        self.translate_abc_radio.setChecked(True)
+        self._t_mode.addButton(self.translate_abc_radio)
+        self._t_mode.addButton(self.translate_xyz_radio)
+        t_layout.addWidget(self.translate_abc_radio, 1, 0)
+        t_layout.addWidget(self.translate_xyz_radio, 1, 1)
+        self.translate_labels, self.translate_spinboxes = [], []
+        for i in range(3):
+            from PySide6.QtWidgets import QDoubleSpinBox
+
+            lbl = QLabel()
+            sb = QDoubleSpinBox()
+            sb.setRange(-1000.0, 1000.0)
+            sb.setSingleStep(0.1)
+            sb.setDecimals(3)
+            t_layout.addWidget(lbl, i + 2, 0)
+            t_layout.addWidget(sb, i + 2, 1)
+            self.translate_labels.append(lbl)
+            self.translate_spinboxes.append(sb)
+        self.translate_xyz_radio.toggled.connect(self._refresh_translate_labels)
+        self._refresh_translate_labels()
+        apply_t = QPushButton("Apply Translation")
+        apply_t.clicked.connect(self.apply_translation)
+        t_layout.addWidget(apply_t, 5, 0, 1, 2)
+        lay.addWidget(t_group)
+
+        r_group = QWidget()
+        r_layout = QGridLayout(r_group)
+        r_layout.addWidget(QLabel("Rotation (degrees):"), 0, 0, 1, 3)
+        self._r_mode = QButtonGroup(r_group)
+        self.rotate_abc_radio = QRadioButton("ABC mode")
+        self.rotate_xyz_radio = QRadioButton("XYZ mode")
+        self.rotate_manual_radio = QRadioButton("Manual")
+        self.rotate_abc_radio.setChecked(True)
+        for rb in (self.rotate_abc_radio, self.rotate_xyz_radio, self.rotate_manual_radio):
+            self._r_mode.addButton(rb)
+        r_layout.addWidget(self.rotate_abc_radio, 1, 0)
+        r_layout.addWidget(self.rotate_xyz_radio, 1, 1)
+        r_layout.addWidget(self.rotate_manual_radio, 1, 2)
+        self.rotate_labels, self.rotate_spinboxes = [], []
+        for i in range(3):
+            from PySide6.QtWidgets import QDoubleSpinBox
+
+            lbl = QLabel()
+            sb = QDoubleSpinBox()
+            sb.setRange(-360.0, 360.0)
+            sb.setSingleStep(1.0)
+            sb.setDecimals(2)
+            r_layout.addWidget(lbl, i + 2, 0)
+            r_layout.addWidget(sb, i + 2, 1, 1, 2)
+            self.rotate_labels.append(lbl)
+            self.rotate_spinboxes.append(sb)
+        self.manual_input_widget = QWidget()
+        m_row = QHBoxLayout(self.manual_input_widget)
+        m_row.setContentsMargins(0, 0, 0, 0)
+        m_row.addWidget(QLabel("Axis (idx1, idx2):"))
+        self.manual_axis_edit = QLineEdit()
+        self.manual_axis_edit.setPlaceholderText("e.g., 0, 5")
+        m_row.addWidget(self.manual_axis_edit)
+        r_layout.addWidget(self.manual_input_widget, 5, 0, 1, 3)
+        self.manual_input_widget.setVisible(False)
+        for rb in (self.rotate_xyz_radio, self.rotate_manual_radio):
+            rb.toggled.connect(self._refresh_rotate_labels)
+        self._refresh_rotate_labels()
+        apply_r = QPushButton("Apply Rotation")
+        apply_r.clicked.connect(self.apply_rotation)
+        r_layout.addWidget(apply_r, 6, 0, 1, 3)
+        lay.addWidget(r_group)
+
+    def _build_view_tab(self) -> None:
+        lay = self.view_tab.layout_
+        lay.addWidget(QLabel("=== View Controls ==="))
+        self.toggle_indices_button = QPushButton("Toggle Atom Indices")
+        self.toggle_indices_button.clicked.connect(self.toggle_atom_indices)
+        lay.addWidget(self.toggle_indices_button)
+        self.reset_camera_button = QPushButton("Reset Camera")
+        self.reset_camera_button.clicked.connect(lambda: self.redraw(force_reset=True))
+        lay.addWidget(self.reset_camera_button)
+        cam_group = QWidget()
+        cam_grid = QGridLayout(cam_group)
+        self.camera_buttons = {}
+        for i, label in enumerate(("a", "b", "c", "a*", "b*", "c*")):
+            btn = QPushButton(label)
+            btn.clicked.connect(lambda _checked, lbl=label: self.set_camera_along_axis(lbl))
+            cam_grid.addWidget(btn, i // 3, i % 3)
+            self.camera_buttons[label] = btn
+        lay.addWidget(cam_group)
+
+        lay.addSpacing(12)
+        lay.addWidget(QLabel("=== Symmetry Elements ==="))
+        self.elements_master = QCheckBox("Show symmetry elements")
+        self.elements_master.setChecked(False)
+        self.elements_master.stateChanged.connect(self._refresh_elements)
+        lay.addWidget(self.elements_master)
+        self.elements_planes = QCheckBox("Planes")
+        self.elements_planes.setChecked(True)
+        self.elements_planes.stateChanged.connect(self._refresh_elements)
+        lay.addWidget(self.elements_planes)
+        self.elements_axes = QCheckBox("Axes")
+        self.elements_axes.setChecked(True)
+        self.elements_axes.stateChanged.connect(self._refresh_elements)
+        lay.addWidget(self.elements_axes)
+        self.elements_centres = QCheckBox("Centres")
+        self.elements_centres.setChecked(True)
+        self.elements_centres.stateChanged.connect(self._refresh_elements)
+        lay.addWidget(self.elements_centres)
+        legend = QLabel(
+            "Lines: rotation axes (dashed = screw). "
+            "Steel-blue: mirror planes. Teal: glide planes. Magenta: inversion centres."
+        )
+        legend.setWordWrap(True)
+        lay.addWidget(legend)
+
+    # ======================================================================
+    # Model lifecycle
+    # ======================================================================
+
+    def set_model(self, model: EditorModel, source_mol=None) -> None:
+        self.model = model
+        self._source_mol = source_mol
+        self.picking_callback = None
+        self._selection_au = []
+        self._op_highlight = None
+        self._edit_selected_idx = None
+        self._sync_cell_spinboxes()
+        self._sync_group_combo()
+        self._build_ops_list()
+        self._sync_undo_buttons()
+        self.redraw(force_reset=True)
+
+    def load_from_host(self) -> None:
+        if self.context is None:
+            return
+        mol = self.context.current_molecule
+        if mol is None:
+            QMessageBox.warning(self, "Cell Editor", "No molecule loaded.")
+            return
+        self.set_model(host.model_from_mol(mol), source_mol=mol)
+
+    def apply_to_host(self) -> None:
+        if self.context is None or self.model is None:
+            return
+        mol = host.mol_from_model(self.model, source_mol=self._source_mol)
+        self.context.current_molecule = mol
+        self._source_mol = mol
+        try:
+            self.context.push_undo_checkpoint()
+            self.context.mark_project_modified()
+            self.context.show_status_message("Cell Editor: structure applied.", 4000)
+        except Exception:
+            pass
+        self.info_label.setText("Applied the full cell to MoleditPy.")
+
+    # ======================================================================
+    # Scene
+    # ======================================================================
+
+    def _supercell_active(self) -> bool:
+        if not self.supercell_checkbox.isChecked():
+            return False
+        return any(sb.value() > 1 for sb in self.supercell_spinboxes.values())
+
+    def _repeats(self) -> tuple[int, int, int]:
+        return tuple(int(self.supercell_spinboxes[axis].value()) for axis in ("a", "b", "c"))
+
+    def redraw(self, force_reset: bool = False) -> None:
+        if self.model is None:
+            return
+        if self._supercell_active():
+            elements, cart, bonds = self.model.supercell(self._repeats())
+            self._current_display = None
+            box_cell = self.model.cell
+        else:
+            display = self.model.generated()
+            self._current_display = display
+            elements, cart = display.elements, display.cart
+            bonds = self.model.display_bonds(display)
+            box_cell = self.model.cell
+        if not force_reset and self.plotter.camera:
+            self._camera_state = self.plotter.camera.copy()
+        self.scene.build(
+            elements, cart, bonds, box_cell,
+            show_labels=self.show_atom_indices and not self._supercell_active(),
+            selection=(),
+        )
+        if force_reset or self._camera_state is None:
+            self.plotter.reset_camera()
+            centre = box_cell.sum(axis=0) / 2.0
+            self.plotter.camera.focal_point = centre
+            self._camera_state = None
+        else:
+            self.plotter.camera = self._camera_state
+        self._refresh_highlights()
+        self._refresh_elements()
+        if self.control_tabs.currentIndex() == self._EDIT_TAB_INDEX:
+            self._refresh_atom_table()
+        self._update_summary()
+
+    def _update_summary(self) -> None:
+        if self.model is None:
+            return
+        full = len(self.model.generated().elements)
+        self.summary_label.setText(
+            f"Asymmetric unit: {len(self.model)} atoms -> full cell: {full} atoms"
+        )
+
+    def _refresh_highlights(self) -> None:
+        display = self._current_display
+        if display is None:
+            self.scene.set_selection(())
+            return
+        if self._op_highlight is not None:
+            indices = np.nonzero(display.op_index == self._op_highlight)[0]
+        elif self._selection_au:
+            indices = np.nonzero(np.isin(display.source, np.array(self._selection_au)))[0]
+        else:
+            indices = ()
+        self.scene.set_selection(indices)
+
+    def _mark(self, au_indices) -> None:
+        self._selection_au = [int(i) for i in au_indices]
+        if self._op_highlight is not None:
+            self._op_highlight = None
+            with QSignalBlocker(self.ops_list):
+                self.ops_list.setCurrentRow(-1)
+        self._refresh_highlights()
+
+    def _refresh_elements(self) -> None:
+        if self.model is None or not hasattr(self, "scene"):
+            return
+        if not self.elements_master.isChecked() or self._supercell_active():
+            self.scene.clear_symmetry_elements()
+            return
+        elements = elements3d.elements_for_group(self.model.space_group)
+        filtered = []
+        for element in elements:
+            if isinstance(element, elements3d.PlaneElement) and self.elements_planes.isChecked():
+                filtered.append(element)
+            elif isinstance(element, (elements3d.AxisElement, elements3d.RotoInversionElement)) and self.elements_axes.isChecked():
+                filtered.append(element)
+            elif isinstance(element, elements3d.CentreElement) and self.elements_centres.isChecked():
+                filtered.append(element)
+        self.scene.set_symmetry_elements(filtered, self.model.cell)
+
+    # ======================================================================
+    # Space group and operations list
+    # ======================================================================
+
+    def _sync_group_combo(self) -> None:
+        if self.model is None:
+            return
+        for row in range(self.group_combo.count()):
+            if self.group_combo.itemData(row) == self.model.space_group:
+                with QSignalBlocker(self.group_combo):
+                    self.group_combo.setCurrentIndex(row)
+                return
+
+    def _build_ops_list(self) -> None:
+        if self.model is None:
+            return
+        ops = symmetry.operations_as_xyz(self.model.space_group)
+        with QSignalBlocker(self.ops_list):
+            self.ops_list.clear()
+            for index, text in enumerate(ops):
+                suffix = " (identity)" if index == 0 else ""
+                self.ops_list.addItem(f"{index + 1}. {text}{suffix}")
+            self.ops_list.setCurrentRow(-1)
+        self.ops_header.setText(f"Symmetry operations: {len(ops)}")
+        self._op_highlight = None
+
+    def _on_group_activated(self, row: int) -> None:
+        if self.model is None or row < 0:
+            return
+        number = self.group_combo.itemData(row)
+        if number is None or int(number) == self.model.space_group:
+            return
+        self.model.push_undo()
+        self.model.set_space_group(int(number))
+        self._selection_au = []
+        self._sync_cell_spinboxes()
+        self._build_ops_list()
+        self._sync_undo_buttons()
+        self.redraw()
+
+    def _on_op_selected(self, row: int) -> None:
+        self._op_highlight = row if row >= 0 else None
+        if row >= 0:
+            self._selection_au = []
+        self._refresh_highlights()
+
+    def select_generated_atom(self, gen_index: int) -> None:
+        display = self._current_display
+        if display is None or not 0 <= gen_index < len(display.elements):
+            return
+        op_index = int(display.op_index[gen_index])
+        source = int(display.source[gen_index])
+        ops = symmetry.operations_as_xyz(self.model.space_group)
+        self.info_label.setText(
+            f"Atom {gen_index} ({display.elements[gen_index]}) - generated by operation "
+            f"{op_index + 1}: {ops[op_index]} from asymmetric-unit atom {source}."
+        )
+        with QSignalBlocker(self.ops_list):
+            self.ops_list.setCurrentRow(op_index)
+        self._op_highlight = op_index
+        self._selection_au = []
+        self._refresh_highlights()
+
+    # ======================================================================
+    # Cell parameter widgets
+    # ======================================================================
+
+    def _sync_cell_spinboxes(self) -> None:
+        if self.model is None:
+            return
+        lengths, angles = self.model.cell_parameters()
+        values = {
+            "a": lengths[0], "b": lengths[1], "c": lengths[2],
+            "alpha": angles[0], "beta": angles[1], "gamma": angles[2],
+        }
+        for name, sb in self.param_inputs.items():
+            with QSignalBlocker(sb):
+                sb.setValue(float(np.clip(values[name], sb.minimum(), sb.maximum())))
+        self._apply_spinbox_constraints()
+
+    def _set_spinbox_values(self, params: dict) -> None:
+        for name, sb in self.param_inputs.items():
+            if name in params:
+                with QSignalBlocker(sb):
+                    sb.setValue(float(np.clip(params[name], sb.minimum(), sb.maximum())))
+
+    def _apply_spinbox_constraints(self) -> None:
+        if self.model is None:
+            return
+        rules = symmetry.constraints(self.model.space_group)
+        angle_names = ("alpha", "beta", "gamma")
+        for i, fixed in enumerate(rules["angle_fixed"]):
+            sb = self.param_inputs[angle_names[i]]
+            sb.setEnabled(fixed is None)
+            if fixed is not None:
+                with QSignalBlocker(sb):
+                    sb.setValue(fixed)
+
+    def _mirror_equal(self, names, groups, changed: str) -> None:
+        index = names.index(changed)
+        group = groups[index]
+        if sum(1 for g in groups if g == group) < 2:
+            return
+        value = self.param_inputs[changed].value()
+        for name, g in zip(names, groups):
+            if g == group and name != changed:
+                with QSignalBlocker(self.param_inputs[name]):
+                    self.param_inputs[name].setValue(value)
+
+    def _on_length_changed(self, name: str) -> None:
+        if self.model is None:
+            return
+        rules = symmetry.constraints(self.model.space_group)
+        self._mirror_equal(("a", "b", "c"), rules["length_groups"], name)
+
+    def _on_angle_changed(self, name: str) -> None:
+        if self.model is None:
+            return
+        rules = symmetry.constraints(self.model.space_group)
+        self._mirror_equal(("alpha", "beta", "gamma"), rules["angle_groups"], name)
+
+    def _spinbox_params(self):
+        lengths = tuple(self.param_inputs[n].value() for n in ("a", "b", "c"))
+        angles = tuple(self.param_inputs[n].value() for n in ("alpha", "beta", "gamma"))
+        return lengths, angles
+
+    def apply_cell_parameters(self) -> None:
+        if self.model is None:
+            return
+        try:
+            self.model.push_undo()
+            lengths, angles = self._spinbox_params()
+            self.model.set_cell_parameters(lengths, angles)
+            self._sync_cell_spinboxes()
+            self._sync_undo_buttons()
+            self.redraw()
+        except Exception as exc:
+            QMessageBox.critical(self, "Cell Error", f"Invalid cell parameters:\n{exc}")
+
+    def optimize_cell_size(self) -> None:
+        if self.model is None or len(self.model) == 0:
+            return
+        try:
+            self.model.push_undo()
+            params = self.model.autofit()
+            self._set_spinbox_values(params)
+            self._sync_undo_buttons()
+            self.redraw(force_reset=True)
+        except Exception as exc:
+            QMessageBox.critical(self, "Error", f"Auto-fit cell failed:\n{exc}")
+
+    # ======================================================================
+    # File operations
+    # ======================================================================
+
+    def new_empty_structure(self) -> None:
+        lengths, angles = self._spinbox_params()
+        model = EditorModel(name="structure")
+        try:
+            model.set_cell_parameters(lengths, angles)
+        except ValueError:
+            model.cell = np.eye(3) * 10.0
+        self.set_model(model)
+        self.control_tabs.setCurrentIndex(self._EDIT_TAB_INDEX)
+
+    def load_file(self) -> None:
+        file_name, _ = QFileDialog.getOpenFileName(
+            self, "Open Structure File", "",
+            "Crystallographic Information Files (*.cif);;All Files (*.*)",
+        )
+        if not file_name:
+            return
+        try:
+            with open(file_name, encoding="utf-8", errors="replace") as handle:
+                data = cif_io.read_cif(handle.read())
+            cell = geometry.cellpar_to_cell(data["lengths"], data["angles"])
+            positions = geometry.fractional_to_cartesian(data["frac"], cell)
+            model = EditorModel(
+                elements=data["elements"],
+                positions=positions,
+                cell=cell,
+                space_group=data["space_group"],
+                name=data["name"],
+            )
+            self.set_model(model)
+        except Exception as exc:
+            QMessageBox.critical(self, "Error", f"Failed to load file:\n{exc}")
+
+    def save_cif_file(self) -> None:
+        if self.model is None:
+            return
+        file_name, _ = QFileDialog.getSaveFileName(
+            self, "Save as CIF", "",
+            "Crystallographic Information File (*.cif)",
+        )
+        if file_name:
+            try:
+                with open(file_name, "w", encoding="utf-8") as handle:
+                    handle.write(cif_io.write_cif(self.model))
+                QMessageBox.information(self, "Success", f"File saved:\n{file_name}")
+            except Exception as exc:
+                QMessageBox.critical(self, "Error", f"Failed to save file:\n{exc}")
+
+    # ======================================================================
+    # Undo / redo
+    # ======================================================================
+
+    def _sync_undo_buttons(self) -> None:
+        if self.model is None:
+            return
+        self.undo_button.setEnabled(self.model.can_undo)
+        self.redo_button.setEnabled(self.model.can_redo)
+
+    def _push_undo(self) -> None:
+        if self.model is not None:
+            self.model.push_undo()
+            self._sync_undo_buttons()
+
+    def undo(self) -> None:
+        if self.model is not None and self.model.undo():
+            self._after_restore()
+
+    def redo(self) -> None:
+        if self.model is not None and self.model.redo():
+            self._after_restore()
+
+    def _after_restore(self) -> None:
+        self._selection_au = []
+        self._edit_selected_idx = None
+        self._sync_cell_spinboxes()
+        self._sync_group_combo()
+        self._build_ops_list()
+        self._sync_undo_buttons()
+        self.redraw()
+
+    # ======================================================================
+    # Tabs and supercell
+    # ======================================================================
+
+    def _on_tab_changed(self, index: int) -> None:
+        if index == self._EDIT_TAB_INDEX:
+            self._refresh_atom_table()
+            self.picking_callback = self._on_edit_atom_picked
+        elif self.picking_callback == self._on_edit_atom_picked:
+            self.picking_callback = None
+
+    def _on_supercell_changed(self, _value=None) -> None:
+        if self.model is not None:
+            self.redraw()
+
+    def _disable_picking(self) -> None:
+        self.picking_callback = None
+
+    # ======================================================================
+    # Picking and dragging
+    # ======================================================================
+
+    def _world_to_display(self, point):
+        renderer = self.plotter.renderer
+        renderer.SetWorldPoint(float(point[0]), float(point[1]), float(point[2]), 1.0)
+        renderer.WorldToDisplay()
+        disp = renderer.GetDisplayPoint()
+        return np.array([disp[0], disp[1]]), disp[2]
+
+    def _display_ray(self, x: float, y: float):
+        renderer = self.plotter.renderer
+        renderer.SetDisplayPoint(float(x), float(y), 0.0)
+        renderer.DisplayToWorld()
+        near4 = renderer.GetWorldPoint()
+        near = np.array(near4[:3]) / near4[3]
+        renderer.SetDisplayPoint(float(x), float(y), 1.0)
+        renderer.DisplayToWorld()
+        far4 = renderer.GetWorldPoint()
+        far = np.array(far4[:3]) / far4[3]
+        direction = far - near
+        return near, direction / np.linalg.norm(direction)
+
+    def _plane_intersection(self, x: float, y: float):
+        origin, direction = self._display_ray(x, y)
+        denom = float(direction @ self._drag_plane_normal)
+        if abs(denom) < 1e-9:
+            return None
+        t = float((self._drag_plane_point - origin) @ self._drag_plane_normal) / denom
+        return origin + t * direction
+
+    def _pick_display(self, x: float, y: float):
+        display = self._current_display
+        if display is None or len(display.elements) == 0:
+            return None
+        projected = np.empty((len(display.elements), 2))
+        depths = np.empty(len(display.elements))
+        for index, point in enumerate(display.cart):
+            projected[index], depths[index] = self._world_to_display(point)
+        dists = np.linalg.norm(projected - np.array([x, y]), axis=1)
+        best = int(np.argmin(dists))
+        if dists[best] > _PICK_PIXEL_THRESHOLD:
+            return None
+        near = np.nonzero(dists <= dists[best] + 6.0)[0]
+        return int(near[np.argmin(depths[near])])
+
+    def _event_xy(self, event):
+        pos = event.position()
+        return pos.x(), self.plotter.height() - pos.y()
+
+    def _press_event(self, event) -> bool:
+        if self.model is None or self._current_display is None:
+            return False
+        x, y = self._event_xy(event)
+        gen = self._pick_display(x, y)
+        if gen is None:
+            return False
+        if self.picking_callback is not None:
+            self._pending_pick = (gen, (x, y))
+            return True
+        source = int(self._current_display.source[gen])
+        if self._selection_au and source in self._selection_au:
+            indices = list(self._selection_au)
+        else:
+            indices = [source]
+        camera = self.plotter.camera
+        normal = np.asarray(camera.focal_point, dtype=float) - np.asarray(camera.position, dtype=float)
+        if float(np.linalg.norm(normal)) < 1e-12:
+            return False
+        self._drag_plane_normal = normal / np.linalg.norm(normal)
+        self._drag_plane_point = np.array(self._current_display.cart[gen], dtype=float)
+        start = self._plane_intersection(x, y)
+        if start is None:
+            return False
+        self._drag_session = DragSession(self.model, indices)
+        self._drag_start = start
+        self._drag_press_xy = (x, y)
+        self._drag_atom = gen
+        self._drag_moved = False
+        self._set_camera_enabled(False)
+        return True
+
+    def _move_event(self, event) -> bool:
+        if self._pending_pick is not None:
+            return True
+        session = self._drag_session
+        if session is None:
+            return False
+        x, y = self._event_xy(event)
+        if not self._drag_moved:
+            px, py = self._drag_press_xy
+            if (x - px) ** 2 + (y - py) ** 2 <= _CLICK_PIXEL_THRESHOLD ** 2:
+                return True
+            self._drag_moved = True
+        point = self._plane_intersection(x, y)
+        if point is None:
+            return True
+        session.apply_delta(point - self._drag_start)
+        display = self.model.generated()
+        moved = np.nonzero(np.isin(display.source, np.array(session.indices)))[0]
+        self.scene.update_positions(display.cart, moved)
+        return True
+
+    def _release_event(self, event) -> bool:
+        if self._pending_pick is not None:
+            gen, (px, py) = self._pending_pick
+            self._pending_pick = None
+            x, y = self._event_xy(event)
+            if (x - px) ** 2 + (y - py) ** 2 <= _CLICK_PIXEL_THRESHOLD ** 2:
+                self._dispatch_pick(gen)
+            return True
+        session = self._drag_session
+        if session is None:
+            return False
+        self._drag_session = None
+        self._set_camera_enabled(True)
+        if self._drag_moved:
+            session.commit()
+            self._current_display = self.model.generated()
+            self._sync_undo_buttons()
+            if self.show_atom_indices:
+                self.scene._draw_labels()
+            if self.control_tabs.currentIndex() == self._EDIT_TAB_INDEX:
+                self._refresh_atom_table()
+        else:
+            session.cancel()
+            if self._drag_atom is not None:
+                self.select_generated_atom(self._drag_atom)
+        self._drag_atom = None
+        self._drag_moved = False
+        return True
+
+    def _escape_event(self) -> bool:
+        if self._pending_pick is not None:
+            self._pending_pick = None
+            return True
+        session = self._drag_session
+        if session is None:
+            return False
+        self._drag_session = None
+        session.cancel()
+        self._set_camera_enabled(True)
+        display = self.model.generated()
+        moved = np.nonzero(np.isin(display.source, np.array(session.indices)))[0]
+        self.scene.update_positions(display.cart, moved)
+        if self.show_atom_indices:
+            self.scene._draw_labels()
+        self._drag_atom = None
+        self._drag_moved = False
+        return True
+
+    def _dispatch_pick(self, gen_index: int) -> None:
+        display = self._current_display
+        if display is None or not 0 <= gen_index < len(display.elements):
+            return
+        if self.picking_callback is not None:
+            self.picking_callback(int(display.source[gen_index]))
+        else:
+            self.select_generated_atom(gen_index)
+
+    def _set_camera_enabled(self, enabled: bool) -> None:
+        try:
+            import vtk
+
+            interactor = self.plotter.GetInteractor()
+            if enabled:
+                if self._saved_style is not None:
+                    interactor.SetInteractorStyle(self._saved_style)
+                    self._saved_style = None
+            else:
+                self._saved_style = interactor.GetInteractorStyle()
+                interactor.SetInteractorStyle(vtk.vtkInteractorStyle())
+        except Exception:
+            pass
+
+    def _on_edit_atom_picked(self, au_index: int) -> None:
+        if self.model is None or not 0 <= au_index < len(self.model):
+            return
+        self._edit_selected_idx = au_index
+        if au_index < self._atom_table.rowCount():
+            self._atom_table.selectRow(au_index)
+        self._bond_idx1.setValue(au_index)
+        self._mark([au_index])
+        display = self.model.generated()
+        count = int(np.count_nonzero(display.source == au_index))
+        self.info_label.setText(
+            f"Asymmetric-unit atom {au_index} ({self.model.elements[au_index]}) - "
+            f"{count} equivalent(s) in the full cell."
+        )
+
+    # ======================================================================
+    # Structure operations
+    # ======================================================================
+
+    def shift_into_cell(self) -> None:
+        if self.model is None:
+            return
+        try:
+            self.model.push_undo()
+            self.model.shift_into_cell()
+            self._sync_undo_buttons()
+            self.redraw()
+        except Exception as exc:
+            QMessageBox.critical(self, "Error", f"Failed to shift into cell:\n{exc}")
+
+    def wrap_atoms(self) -> None:
+        if self.model is None:
+            return
+        try:
+            self.model.push_undo()
+            self.model.wrap()
+            self._sync_undo_buttons()
+            self.redraw()
+        except Exception as exc:
+            QMessageBox.critical(self, "Error", f"Failed to wrap atoms:\n{exc}")
+
+    def complete_molecule(self) -> None:
+        if self.model is None:
+            return
+        try:
+            self.model.push_undo()
+            self.model.complete_molecule()
+            self._sync_undo_buttons()
+            self.redraw()
+        except Exception as exc:
+            QMessageBox.critical(self, "Error", f"Failed to complete molecule:\n{exc}")
+
+    def rotate_into_cell(self) -> None:
+        if self.model is None or len(self.model) == 0:
+            return
+        try:
+            candidates = self.model.find_rotation_candidates()
+        except Exception as exc:
+            QMessageBox.critical(self, "Error", f"Detection failed:\n{exc}")
+            return
+        if not candidates:
+            QMessageBox.warning(
+                self, "Rotate into Cell",
+                "No atoms found on cell axes or planes.\n"
+                "At least 2 atoms on an axis or 3 atoms on a plane are needed.",
+            )
+            return
+        best = max(candidates, key=lambda c: c["count"])
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Rotate into Cell")
+        msg.setText(
+            f"Detected {len(candidates)} axis/plane candidate(s).\n"
+            f"Best match: {best['name']} with {best['count']} atoms.\n\n"
+            "Rotate around this axis/plane to fit inside the cell?"
+        )
+        auto_btn = msg.addButton("Use Auto-Detected", QMessageBox.ButtonRole.AcceptRole)
+        manual_btn = msg.addButton("Manual Select", QMessageBox.ButtonRole.ActionRole)
+        msg.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        msg.exec()
+        clicked = msg.clickedButton()
+        if clicked == auto_btn:
+            candidate = best
+        elif clicked == manual_btn:
+            text, ok = QInputDialog.getText(
+                self, "Manual Selection",
+                "Enter two atom indices defining the rotation axis (e.g., 0, 1):",
+            )
+            if not ok or not text.strip():
+                return
+            try:
+                parts = [part.strip() for part in text.split(",")]
+                if len(parts) != 2:
+                    raise ValueError("Exactly two indices are required.")
+                i1, i2 = int(parts[0]), int(parts[1])
+                if not (0 <= i1 < len(self.model) and 0 <= i2 < len(self.model)):
+                    raise ValueError("Atom indices out of range.")
+                candidate = self.model.manual_axis_candidate(i1, i2)
+            except Exception as exc:
+                QMessageBox.warning(self, "Input Error", f"Invalid indices:\n{exc}")
+                return
+        else:
+            return
+        try:
+            self.model.push_undo()
+            angle = self.model.apply_rotation_candidate(candidate)
+            self._sync_undo_buttons()
+            self.redraw()
+            QMessageBox.information(
+                self, "Success",
+                f"Rotated by {angle:.1f} degrees around {candidate['name']}.",
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Error", f"Failed to rotate into cell:\n{exc}")
+
+    def open_fit_dialog(self) -> None:
+        if self.model is None or len(self.model) == 0:
+            return
+        self._fit_dialog = FitDialog(
+            self.model, self.redraw, self._mark, lambda: None,
+            self._disable_picking, self._push_undo, self._set_spinbox_values,
+            parent=self,
+        )
+        self.picking_callback = self._fit_dialog.picking_callback
+        self._fit_dialog.show()
+
+    def open_delete_dialog(self) -> None:
+        if self.model is None or len(self.model) == 0:
+            return
+        self._delete_dialog = DeleteDialog(
+            self.model, self.redraw, self._mark, lambda: None,
+            self._disable_picking, self._push_undo, parent=self,
+        )
+        self.picking_callback = self._delete_dialog.picking_callback
+        self._delete_dialog.show()
+
+    def open_group_control(self) -> None:
+        if self.model is None or len(self.model) == 0:
+            return
+        self._group_pick_dialog = GroupPickingDialog(
+            self.model, self.redraw, self._mark, lambda: None,
+            self._disable_picking, self._open_group_op_dialog, parent=self,
+        )
+        self.picking_callback = self._group_pick_dialog.picking_callback
+        self._group_pick_dialog.show()
+
+    def _open_group_op_dialog(self, indices) -> None:
+        self._group_op_dialog = GroupOperationDialog(
+            self.model, indices, self.redraw, self._push_undo, parent=self
+        )
+        self._group_op_dialog.show()
+
+    # ======================================================================
+    # Edit tab
+    # ======================================================================
+
+    def _refresh_atom_table(self) -> None:
+        if self.model is None:
+            return
+        if self._coord_abc_radio.isChecked():
+            positions = self.model.frac_positions
+        else:
+            positions = self.model.positions
+        with QSignalBlocker(self._atom_table):
+            self._atom_table.setRowCount(len(self.model))
+            for row, (element, pos) in enumerate(zip(self.model.elements, positions)):
+                index_item = QTableWidgetItem(str(row))
+                index_item.setFlags(index_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self._atom_table.setItem(row, 0, index_item)
+                self._atom_table.setItem(row, 1, QTableWidgetItem(element))
+                for col, value in enumerate(pos):
+                    self._atom_table.setItem(row, col + 2, QTableWidgetItem(f"{value:.6f}"))
+        self._bond_idx1.setMaximum(max(0, len(self.model) - 1))
+        self._bond_idx2.setMaximum(max(0, len(self.model) - 1))
+
+    def _on_table_row_selected(self) -> None:
+        rows = self._atom_table.selectionModel().selectedRows()
+        if not rows or self.model is None:
+            return
+        index = rows[0].row()
+        self._edit_selected_idx = index
+        self._mark([index])
+        display = self.model.generated()
+        count = int(np.count_nonzero(display.source == index))
+        self.info_label.setText(
+            f"Asymmetric-unit atom {index} ({self.model.elements[index]}) - "
+            f"{count} equivalent(s) in the full cell."
+        )
+
+    def _table_atom_data(self, row: int):
+        element = geometry.normalize_symbol(self._atom_table.item(row, 1).text())
+        if not geometry.is_valid_element(element):
+            raise ValueError(f"Invalid element symbol: {self._atom_table.item(row, 1).text()}")
+        coords = np.array([float(self._atom_table.item(row, col).text()) for col in (2, 3, 4)])
+        if self._coord_abc_radio.isChecked():
+            cart = geometry.fractional_to_cartesian(coords, self.model.cell)
+        else:
+            cart = coords
+        return element, cart
+
+    def _apply_selected_row(self) -> None:
+        if self.model is None or self._edit_selected_idx is None:
+            return
+        row = self._edit_selected_idx
+        if row >= self._atom_table.rowCount():
+            return
+        try:
+            element, cart = self._table_atom_data(row)
+            self.model.push_undo()
+            self.model.set_atom(row, element, cart)
+            self._sync_undo_buttons()
+            self.redraw()
+        except Exception as exc:
+            QMessageBox.warning(self, "Input Error", str(exc))
+
+    def _apply_all_rows(self) -> None:
+        if self.model is None:
+            return
+        try:
+            updates = [self._table_atom_data(row) for row in range(self._atom_table.rowCount())]
+            self.model.push_undo()
+            for row, (element, cart) in enumerate(updates):
+                self.model.set_atom(row, element, cart)
+            self._sync_undo_buttons()
+            self.redraw()
+        except Exception as exc:
+            QMessageBox.warning(self, "Input Error", str(exc))
+
+    def _add_atom_row(self) -> None:
+        if self.model is None:
+            return
+        self.model.push_undo()
+        centre = self.model.cell.sum(axis=0) / 2.0
+        index = self.model.add_atom("H", centre)
+        self._sync_undo_buttons()
+        self.redraw()
+        self._refresh_atom_table()
+        self._atom_table.selectRow(index)
+
+    def _remove_selected_atom(self) -> None:
+        if self.model is None or self._edit_selected_idx is None:
+            return
+        index = self._edit_selected_idx
+        self.model.push_undo()
+        self.model.remove_atoms([index])
+        self._edit_selected_idx = None
+        self._mark([])
+        self._sync_undo_buttons()
+        self.redraw()
+
+    def _set_bond(self) -> None:
+        if self.model is None:
+            return
+        try:
+            i1 = self._bond_idx1.value()
+            i2 = self._bond_idx2.value()
+            order = self._bond_order_combo.currentIndex()
+            self.model.push_undo()
+            self.model.set_bond(i1, i2, order)
+            self._sync_undo_buttons()
+            self.redraw()
+        except Exception as exc:
+            QMessageBox.warning(self, "Input Error", str(exc))
+
+    def detect_bonds(self) -> None:
+        if self.model is None or len(self.model) == 0:
+            return
+        reply = QMessageBox.question(
+            self, "Detect Bonds",
+            "Auto-detect bonds using distance cutoffs?\nThis will overwrite any existing bond data.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self.model.push_undo()
+        self.model.detect_bonds()
+        self._sync_undo_buttons()
+        self.redraw()
+
+    # ======================================================================
+    # Whole-structure transforms
+    # ======================================================================
+
+    def _refresh_translate_labels(self) -> None:
+        if self.translate_xyz_radio.isChecked():
+            self.translate_header_label.setText("Translation (Angstrom):")
+            axes = ["X", "Y", "Z"]
+        else:
+            self.translate_header_label.setText("Translation (Fractional):")
+            axes = ["a", "b", "c"]
+        for lbl, axis in zip(self.translate_labels, axes):
+            lbl.setText(f"{axis}:")
+
+    def apply_translation(self) -> None:
+        if self.model is None or len(self.model) == 0:
+            return
+        try:
+            values = [sb.value() for sb in self.translate_spinboxes]
+            if self.translate_xyz_radio.isChecked():
+                shift = np.array(values)
+            else:
+                shift = np.array(values) @ self.model.cell
+            self.model.push_undo()
+            self.model.translate(None, shift)
+            self._sync_undo_buttons()
+            self.redraw()
+        except Exception as exc:
+            QMessageBox.critical(self, "Error", f"Translation failed:\n{exc}")
+
+    def _refresh_rotate_labels(self) -> None:
+        is_xyz = self.rotate_xyz_radio.isChecked()
+        is_manual = self.rotate_manual_radio.isChecked()
+        self.manual_input_widget.setVisible(is_manual)
+        for lbl in self.rotate_labels:
+            lbl.setVisible(True)
+        for sb in self.rotate_spinboxes:
+            sb.setVisible(True)
+        if is_xyz:
+            axes = ["X", "Y", "Z"]
+            for lbl, axis in zip(self.rotate_labels, axes):
+                lbl.setText(f"Around {axis}:")
+        elif is_manual:
+            self.rotate_labels[0].setText("Angle:")
+            for widget in (self.rotate_labels[1], self.rotate_spinboxes[1],
+                           self.rotate_labels[2], self.rotate_spinboxes[2]):
+                widget.setVisible(False)
+        else:
+            axes = ["a", "b", "c"]
+            for lbl, axis in zip(self.rotate_labels, axes):
+                lbl.setText(f"Around {axis}:")
+
+    def apply_rotation(self) -> None:
+        if self.model is None or len(self.model) == 0:
+            return
+        try:
+            positions = self.model.positions
+            centroid = positions.mean(axis=0)
+            matrices = []
+            if self.rotate_manual_radio.isChecked():
+                text = self.manual_axis_edit.text().strip()
+                if not text:
+                    QMessageBox.warning(self, "Warning", "Please specify two atom indices for the rotation axis.")
+                    return
+                parts = [part.strip() for part in text.split(",")]
+                if len(parts) != 2:
+                    raise ValueError("Exactly two indices required.")
+                idx1, idx2 = int(parts[0]), int(parts[1])
+                if not (0 <= idx1 < len(self.model) and 0 <= idx2 < len(self.model)):
+                    raise ValueError("Atom indices out of range.")
+                vec = geometry.min_image_cart_offset(
+                    self.model.cell, positions[idx1], positions[idx2]
+                )
+                if float(np.linalg.norm(vec)) < 1e-9:
+                    raise ValueError("Selected atoms are at the same position; cannot define a rotation axis.")
+                centre = positions[idx1] + vec / 2.0
+                matrices.append(
+                    (geometry.rotation_matrix(vec, np.radians(self.rotate_spinboxes[0].value())), centre)
+                )
+            elif self.rotate_xyz_radio.isChecked():
+                idx, ok = QInputDialog.getInt(
+                    self, "Rotation Center", "Enter atom index to use as rotation center:",
+                    0, 0, len(self.model) - 1, 1,
+                )
+                if not ok:
+                    return
+                matrices.append(
+                    (geometry.euler_xyz_matrix([sb.value() for sb in self.rotate_spinboxes]),
+                     positions[idx].copy())
+                )
+            else:
+                for axis_idx, sb in enumerate(self.rotate_spinboxes):
+                    if abs(sb.value()) < 0.01:
+                        continue
+                    vec = self.model.cell[axis_idx]
+                    if float(np.linalg.norm(vec)) < 1e-9:
+                        raise ValueError(f"Cell vector {'abc'[axis_idx]} has zero length.")
+                    on_axis = []
+                    direction = vec / np.linalg.norm(vec)
+                    for pos in positions:
+                        perp = pos - float(pos @ direction) * direction
+                        if float(np.linalg.norm(perp)) < 0.001:
+                            on_axis.append(pos)
+                    centre = (
+                        float(np.mean(on_axis, axis=0) @ direction) * direction
+                        if on_axis else centroid
+                    )
+                    matrices.append(
+                        (geometry.rotation_matrix(vec, np.radians(sb.value())), centre)
+                    )
+            self.model.push_undo()
+            for matrix, centre in matrices:
+                self.model.rotate(None, matrix, centre)
+            self._sync_undo_buttons()
+            self.redraw()
+        except Exception as exc:
+            QMessageBox.critical(self, "Error", f"Rotation failed:\n{exc}")
+
+    # ======================================================================
+    # View controls
+    # ======================================================================
+
+    def toggle_atom_indices(self) -> None:
+        self.show_atom_indices = not self.show_atom_indices
+        self.redraw()
+
+    def set_camera_along_axis(self, label: str) -> None:
+        if self.model is None:
+            return
+        cell = self.model.cell
+        a, b, c = cell
+        volume = float(np.dot(a, np.cross(b, c)))
+        if abs(volume) < 1e-9:
+            return
+        a_star = np.cross(b, c) / volume
+        b_star = np.cross(c, a) / volume
+        c_star = np.cross(a, b) / volume
+        directions = {
+            "a": (a, c), "b": (b, a), "c": (c, b),
+            "a*": (a_star, c), "b*": (b_star, a), "c*": (c_star, b),
+        }
+        if label not in directions:
+            return
+        vec, up_vec = directions[label]
+        if float(np.linalg.norm(vec)) < 1e-9:
+            return
+        direction = vec / np.linalg.norm(vec)
+        up = up_vec / np.linalg.norm(up_vec)
+        centre = cell.sum(axis=0) / 2.0
+        distance = max(float(np.linalg.norm(a)), float(np.linalg.norm(b)), float(np.linalg.norm(c))) * 3.0
+        camera = self.plotter.camera
+        camera.focal_point = centre
+        camera.position = centre + direction * distance
+        camera.up = up
+        self.plotter.render()
