@@ -1,10 +1,22 @@
 # Cell Editor
 
 A MoleditPy plugin for editing the current molecule as a crystal: unit-cell
-parameters, space-group symmetry, and direct manipulation of atoms in a 3D
-view. Version 0.0.1.
+parameters, space-group symmetry, and direct manipulation of atoms.
+Version 0.0.2.
 
 A MoleditPy plugin port of CelleditPy, Hiro Yokoyama's crystal cell editor.
+
+## How it sits in MoleditPy
+
+The editor is a panel docked on the **left side of the MoleditPy main
+window** (open it from **3D Edit > Cell Editor...**; the menu action toggles
+the panel). It has no 3D view of its own: all editing happens in the host's
+main 3D view. The generated full cell is handed to the host as its current
+molecule, so the host renders it with its usual styles; the panel only adds
+overlay actors on the host plotter — the cell box with a/b/c labels,
+symmetry elements, atom-index labels and selection highlights — and removes
+them again when the panel is hidden. While the panel is hidden, the host
+behaves exactly as before.
 
 ## Features
 
@@ -23,9 +35,9 @@ A MoleditPy plugin port of CelleditPy, Hiro Yokoyama's crystal cell editor.
   view or table) names the operation and asymmetric-unit atom behind it.
 - **Symmetry elements in 3D** (View tab, off by default) — rotation and screw
   axes, mirror and glide planes, inversion centres and rotoinversion axes
-  derived from the group's operations and drawn clipped to the cell, with
-  sub-toggles for planes, axes and centres.
-- **Direct dragging** — grab an atom in the 3D view and move it in the
+  derived from the group's operations and drawn clipped to the cell as
+  overlay actors, with sub-toggles for planes, axes and centres.
+- **Direct dragging** — grab an atom in the main 3D view and move it in the
   camera plane. With a symmetry group set, dragging a generated atom moves
   its asymmetric-unit source and every equivalent follows live. A multi-atom
   selection moves rigidly. Release commits the drag as a single undo entry;
@@ -40,12 +52,14 @@ A MoleditPy plugin port of CelleditPy, Hiro Yokoyama's crystal cell editor.
 - **Group operations** — click to select a whole connected molecule, then
   translate or rotate just that group (fractional/Cartesian translation;
   cell-axis, Cartesian or two-atom manual rotation axes).
-- **Supercell display** — tile the cell na x nb x nc for viewing (display
-  only; editing still acts on the unit cell).
+- **Supercell display** — tile the cell na x nb x nc in the main view
+  (display only; editing still acts on the unit cell). Hiding the panel
+  while a supercell is shown puts the unit cell back.
 - **CIF I/O** — load CIF files (cell, sites in fractional or Cartesian form,
   space group by number, name, or symmetry-operation loop) and save CIF with
   the space group, its operation loop and the asymmetric-unit sites.
-- **Undo/redo** — snapshot stack of 50 for every operation.
+- **Undo/redo** — snapshot stack of 50 for every operation (the panel's own
+  Undo/Redo buttons; the host's Ctrl+Z keeps driving the host's history).
 
 ## Usage
 
@@ -57,26 +71,36 @@ the molecule currently open in MoleditPy:
 - Otherwise a vacuum cell is fitted around the molecule and the molecule is
   centred in it.
 
-**Apply to MoleditPy** hands the generated full cell back as the host's
-current molecule, with the cell recorded in the `moleditpy_cell` property
-(compact JSON: lattice rows in Angstrom, zero origin, full periodicity) —
-the convention shared with the other MoleditPy cell tools, so e.g. the
-Large System Viewer draws the cell.
+While the panel is open, every change is pushed to the host immediately:
+the host's current molecule is the generated full cell, with the cell
+recorded in the `moleditpy_cell` property (compact JSON: lattice rows in
+Angstrom, zero origin, full periodicity) — the convention shared with the
+other MoleditPy cell tools, so e.g. the Large System Viewer draws the cell.
+**Apply to MoleditPy** additionally records a host undo checkpoint and marks
+the project modified, like an explicit commit of the current state.
 
 ### Dragging
 
-- Press on an atom to grab it; if it belongs to the current multi-atom
-  selection, the whole selection moves, otherwise just that atom (with
-  symmetry: its asymmetric-unit source, so all equivalents follow).
+- Press on an atom in the main 3D view to grab it; if it belongs to the
+  current multi-atom selection, the whole selection moves, otherwise just
+  that atom (with symmetry: its asymmetric-unit source, so all equivalents
+  follow). Presses on empty space are left to the host, so camera control
+  works as usual; while the panel is open, atom presses belong to the
+  editor and take precedence over the host's own atom picking.
 - The grabbed set moves in the plane parallel to the camera through the
-  grab point. The scene updates in place during the drag — atom glyphs move
-  and only the bond tubes touching moved atoms are rebuilt. The atom table
-  and the host are not touched until release.
-- Release commits once (one undo snapshot, table refresh). Esc cancels and
-  restores the pre-drag positions. A press released without moving is a
-  click: it reports the atom's generating symmetry operation.
+  grab point. During the drag the host molecule's positions update in
+  place (throttled like the host's own drag redraws, and release-only for
+  very large cells) — no host undo checkpoints are created mid-drag.
+- Release commits once (one plugin undo snapshot, one host undo
+  checkpoint, project marked modified). Esc cancels and restores the
+  pre-drag positions. A press released without moving is a click: it
+  reports the atom's generating symmetry operation.
 - While a picking dialog (Delete, Fit, Group) or the Edit tab is active,
   clicks pick atoms for that tool instead of starting a drag.
+- The overlay actors are rebuilt after every redraw the editor triggers.
+  A redraw caused by the host itself (for example switching the 3D style)
+  clears the plotter, overlays included; they reappear at the editor's
+  next refresh.
 
 ## Dependencies
 

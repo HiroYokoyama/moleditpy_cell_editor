@@ -1,14 +1,16 @@
 """Cell Editor plugin for MoleditPy.
 
-Opens a crystal cell editor for the current molecule: cell parameters,
-space-group symmetry with an asymmetric-unit model, symmetry operations
-and elements, supercell display, and direct atom dragging in the 3D view.
-Applying the editor hands the generated full cell back to the host with
-the cell recorded in the ``moleditpy_cell`` property.
+Docks a crystal cell editor panel on the left side of the main window:
+cell parameters, space-group symmetry with an asymmetric-unit model,
+symmetry operations and elements, supercell display, and direct atom
+dragging.  Editing happens in the host's main 3D view -- the generated
+full cell is handed to the host as its current molecule, with the cell
+recorded in the ``moleditpy_cell`` property, and the panel only adds
+overlay actors on the host plotter.  The menu action toggles the panel.
 """
 
 PLUGIN_NAME = "Cell Editor"
-PLUGIN_VERSION = "0.0.1"
+PLUGIN_VERSION = "0.0.2"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Edit the current molecule as a crystal: cell parameters, space-group "
@@ -19,10 +21,15 @@ PLUGIN_TAGS = ["Structure", "Utility"]
 PLUGIN_DEPENDENCIES = ["spglib"]
 
 _WINDOW_ID = "cell_editor"
+_DOCK_OBJECT_NAME = "CellEditorDock"
+_PANEL_WIDTH = 380
 
 
 def _launch(context):
-    from .window import CellEditorWindow
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QDockWidget
+
+    from .window import CellEditorPanel
 
     existing = None
     try:
@@ -31,24 +38,49 @@ def _launch(context):
         existing = None
     if existing is not None:
         try:
-            existing.show()
-            existing.raise_()
-            existing.activateWindow()
+            if existing.isVisible():
+                existing.hide()
+            else:
+                existing.show()
+                existing.raise_()
             return existing
         except Exception:
-            pass
-    parent = None
+            existing = None
+
+    panel = CellEditorPanel(context=context)
+    main_window = None
     try:
-        parent = context.get_main_window()
+        main_window = context.get_main_window()
     except Exception:
-        parent = None
-    window = CellEditorWindow(context=context, parent=parent)
+        main_window = None
+    if main_window is None or not hasattr(main_window, "addDockWidget"):
+        try:
+            context.register_window(_WINDOW_ID, panel)
+        except Exception:
+            pass
+        panel.show()
+        panel.set_active(True)
+        return panel
+
+    for dock in main_window.findChildren(QDockWidget, _DOCK_OBJECT_NAME):
+        main_window.removeDockWidget(dock)
+        dock.deleteLater()
+    dock = QDockWidget("Cell Editor", main_window)
+    dock.setObjectName(_DOCK_OBJECT_NAME)
+    dock.setWidget(panel)
+    main_window.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
     try:
-        context.register_window(_WINDOW_ID, window)
+        main_window.resizeDocks([dock], [_PANEL_WIDTH], Qt.Orientation.Horizontal)
     except Exception:
         pass
-    window.show()
-    return window
+    dock.visibilityChanged.connect(panel.set_active)
+    try:
+        context.register_window(_WINDOW_ID, dock)
+    except Exception:
+        pass
+    dock.show()
+    panel.set_active(dock.isVisible())
+    return dock
 
 
 def run_plugin(context):

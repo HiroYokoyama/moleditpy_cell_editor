@@ -6,10 +6,18 @@ import pytest
 pytest.importorskip("PySide6")
 pytest.importorskip("pyvistaqt")
 
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtWidgets import QMainWindow, QWidget
 from rdkit import Chem
 
 from cell_editor import host
 from cell_editor.model import DragSession
+from cell_editor.render import (
+    BOX_LINE_NAME,
+    BOX_ORIGIN_NAME,
+    LABELS_NAME,
+    SELECTION_NAME,
+)
 
 
 @pytest.fixture(scope="module")
@@ -20,14 +28,126 @@ def app():
     yield application
 
 
+class FakeRenderer:
+    """Orthographic stand-in for the VTK renderer projection calls."""
+
+    WIDTH, HEIGHT, SCALE = 800, 600, 40.0
+
+    def __init__(self):
+        self.actors = {}
+        self._world = (0.0, 0.0, 0.0, 1.0)
+        self._display = (0.0, 0.0, 0.0)
+
+    def SetWorldPoint(self, x, y, z, w):
+        self._world = (x, y, z, w)
+
+    def WorldToDisplay(self):
+        x, y, z, _w = self._world
+        self._display = (
+            x * self.SCALE + self.WIDTH / 2,
+            y * self.SCALE + self.HEIGHT / 2,
+            z,
+        )
+
+    def GetDisplayPoint(self):
+        return self._display
+
+    def SetDisplayPoint(self, x, y, z):
+        self._display = (x, y, z)
+
+    def DisplayToWorld(self):
+        x, y, z = self._display
+        self._world = (
+            (x - self.WIDTH / 2) / self.SCALE,
+            (y - self.HEIGHT / 2) / self.SCALE,
+            z,
+            1.0,
+        )
+
+    def GetWorldPoint(self):
+        return self._world
+
+
+class FakeCamera:
+    def __init__(self):
+        self.position = (0.0, 0.0, 10.0)
+        self.focal_point = (0.0, 0.0, 0.0)
+        self.up = (0.0, 1.0, 0.0)
+
+
+class FakePlotter(QWidget):
+    """QWidget stand-in for the host plotter, recording overlay actors."""
+
+    def __init__(self):
+        super().__init__()
+        self.renderer = FakeRenderer()
+        self.camera = FakeCamera()
+        self.interactor = self
+        self.render_count = 0
+        self.filter_log = []
+        self.resize(FakeRenderer.WIDTH, FakeRenderer.HEIGHT)
+
+    def add_lines(self, points, name=None, **kwargs):
+        self.renderer.actors[name] = ("lines", np.asarray(points, dtype=float))
+        return name
+
+    def add_point_labels(self, points, labels, name=None, **kwargs):
+        self.renderer.actors[name] = ("labels", list(labels))
+        return name
+
+    def add_mesh(self, mesh, name=None, **kwargs):
+        self.renderer.actors[name] = ("mesh", mesh)
+        return name
+
+    def remove_actor(self, actor, **kwargs):
+        if isinstance(actor, str) and actor in self.renderer.actors:
+            del self.renderer.actors[actor]
+            return True
+        return False
+
+    def render(self):
+        self.render_count += 1
+
+    def reset_camera(self):
+        pass
+
+    def installEventFilter(self, filter_obj):
+        self.filter_log.append(("install", filter_obj))
+        super().installEventFilter(filter_obj)
+
+    def removeEventFilter(self, filter_obj):
+        self.filter_log.append(("remove", filter_obj))
+        super().removeEventFilter(filter_obj)
+
+
+class FakeViewManager:
+    def __init__(self, plotter):
+        self.plotter = plotter
+        self.atom_positions_3d = None
+        self.draw_calls = 0
+
+    def draw_molecule_3d(self, mol):
+        self.draw_calls += 1
+
+
+class FakeMainWindow(QMainWindow):
+    def __init__(self, plotter):
+        super().__init__()
+        self.view_3d_manager = FakeViewManager(plotter)
+
+
 class FakeContext:
-    def __init__(self, mol):
+    def __init__(self, mol, main_window=None, plotter=None):
         self._mol = mol
+        self._main_window = main_window
+        self.plotter = plotter
         self.windows = {}
         self.checkpoints = 0
         self.modified = False
         self.messages = []
         self.menu_actions = []
+        self.refresh_calls = 0
+        self.camera_resets = 0
 
     @property
     def current_molecule(self):
@@ -38,7 +158,7 @@ class FakeContext:
         self._mol = mol
 
     def get_main_window(self):
-        return None
+        return self._main_window
 
     def get_window(self, window_id):
         return self.windows.get(window_id)
@@ -57,6 +177,12 @@ class FakeContext:
 
     def show_status_message(self, message, timeout=0):
         self.messages.append(message)
+
+    def refresh_3d_view(self):
+        self.refresh_calls += 1
+
+    def reset_3d_camera(self):
+        self.camera_resets += 1
 
     def get_selected_atom_indices(self):
         return []
@@ -79,48 +205,127 @@ def make_water_mol(cell=None):
     return result
 
 
-def test_window_loads_current_molecule(app):
-    from cell_editor.window import CellEditorWindow
+def make_rig(mol):
+    plotter = FakePlotter()
+    main_window = FakeMainWindow(plotter)
+    context = FakeContext(mol, main_window=main_window, plotter=plotter)
+    return context, main_window, plotter
 
-    context = FakeContext(make_water_mol())
-    window = CellEditorWindow(context=context)
+
+def make_panel(context):
+    from cell_editor.window import CellEditorPanel
+
+    panel = CellEditorPanel(context=context)
+    panel.set_active(True)
+    return panel
+
+
+class StubEvent:
+    def __init__(self, x, y):
+        self._position = QPointF(x, y)
+
+    def position(self):
+        return self._position
+
+    def button(self):
+        return Qt.MouseButton.LeftButton
+
+
+def qt_coords_for(point):
+    x = point[0] * FakeRenderer.SCALE + FakeRenderer.WIDTH / 2
+    y = FakeRenderer.HEIGHT - (point[1] * FakeRenderer.SCALE + FakeRenderer.HEIGHT / 2)
+    return x, y
+
+
+def overlay_names(plotter):
+    return {name for name in plotter.renderer.actors if name.startswith("cell_editor")}
+
+
+def test_panel_loads_current_molecule(app):
+    context, _mw, _plotter = make_rig(make_water_mol())
+    panel = make_panel(context)
     try:
-        assert window.model is not None
-        assert len(window.model) == 3
-        assert window.model.space_group == 1
-        assert "Asymmetric unit: 3 atoms" in window.summary_label.text()
+        assert panel.model is not None
+        assert len(panel.model) == 3
+        assert panel.model.space_group == 1
+        assert "Asymmetric unit: 3 atoms" in panel.summary_label.text()
     finally:
-        window.close()
+        panel.set_active(False)
+        panel.close()
 
 
-def test_window_initializes_cell_from_property(app):
-    from cell_editor.window import CellEditorWindow
-
-    context = FakeContext(make_water_mol(cell=np.eye(3) * 12.0))
-    window = CellEditorWindow(context=context)
+def test_panel_initializes_cell_from_property(app):
+    context, _mw, _plotter = make_rig(make_water_mol(cell=np.eye(3) * 12.0))
+    panel = make_panel(context)
     try:
-        lengths, angles = window.model.cell_parameters()
+        lengths, angles = panel.model.cell_parameters()
         assert lengths == pytest.approx((12.0, 12.0, 12.0))
         assert angles == pytest.approx((90.0, 90.0, 90.0))
     finally:
-        window.close()
+        panel.set_active(False)
+        panel.close()
+
+
+def test_launch_docks_left_pushes_structure_and_overlays(app):
+    import cell_editor
+
+    context, main_window, plotter = make_rig(make_water_mol())
+    main_window.show()
+    cell_editor.initialize(context)
+    launch = context.menu_actions[0][1]
+    dock = launch()
+    try:
+        assert context.windows[cell_editor._WINDOW_ID] is dock
+        assert main_window.dockWidgetArea(dock) == Qt.DockWidgetArea.LeftDockWidgetArea
+        panel = dock.widget()
+        assert panel._active
+        mol = context.current_molecule
+        assert mol.HasProp(host.CELL_PROPERTY)
+        assert mol.GetNumAtoms() == 3
+        names = overlay_names(plotter)
+        assert {BOX_LINE_NAME.format(i) for i in range(12)} <= names
+        assert BOX_ORIGIN_NAME in names
+        assert LABELS_NAME in names
+        assert [entry for entry, _f in plotter.filter_log] == ["install"]
+    finally:
+        main_window.close()
+
+
+def test_launch_toggle_hides_panel_and_removes_overlays(app):
+    import cell_editor
+
+    context, main_window, plotter = make_rig(make_water_mol())
+    main_window.show()
+    cell_editor.initialize(context)
+    launch = context.menu_actions[0][1]
+    dock = launch()
+    try:
+        assert overlay_names(plotter)
+        assert launch() is dock
+        assert not dock.isVisible()
+        assert overlay_names(plotter) == set()
+        assert [entry for entry, _f in plotter.filter_log] == ["install", "remove"]
+        assert launch() is dock
+        assert dock.isVisible()
+        assert overlay_names(plotter)
+        assert [entry for entry, _f in plotter.filter_log] == ["install", "remove", "install"]
+    finally:
+        main_window.close()
 
 
 def test_drag_session_commit_and_apply_to_host(app):
-    from cell_editor.window import CellEditorWindow
-
-    context = FakeContext(make_water_mol())
-    window = CellEditorWindow(context=context)
+    context, _mw, _plotter = make_rig(make_water_mol())
+    panel = make_panel(context)
     try:
-        start_x = float(window.model.positions[0][0])
-        session = DragSession(window.model, [0])
+        start_x = float(panel.model.positions[0][0])
+        session = DragSession(panel.model, [0])
         session.apply_delta(np.array([1.0, 0.0, 0.0]))
-        display = window.model.generated()
-        window.scene.update_positions(display.cart, [0, 1, 2])
+        display = panel.model.generated()
+        panel.scene.update_positions(display.cart, [0, 1, 2])
         session.commit()
-        assert window.model.can_undo
+        assert panel.model.can_undo
 
-        window.apply_to_host()
+        panel.apply_to_host()
         mol = context.current_molecule
         assert mol.HasProp(host.CELL_PROPERTY)
         payload = json.loads(mol.GetProp(host.CELL_PROPERTY))
@@ -133,32 +338,107 @@ def test_drag_session_commit_and_apply_to_host(app):
         assert position.x == pytest.approx(start_x + 1.0)
         assert mol.GetNumAtoms() == 3
     finally:
-        window.close()
+        panel.set_active(False)
+        panel.close()
 
 
-def test_space_group_switch_and_operation_highlight(app):
+def test_space_group_switch_rebuilds_structure_and_overlays(app):
     pytest.importorskip("spglib")
-    from cell_editor.window import CellEditorWindow
-
-    context = FakeContext(make_water_mol())
-    window = CellEditorWindow(context=context)
+    context, _mw, plotter = make_rig(make_water_mol())
+    panel = make_panel(context)
     try:
         row = next(
-            r for r in range(window.group_combo.count())
-            if window.group_combo.itemData(r) == 14
+            r for r in range(panel.group_combo.count())
+            if panel.group_combo.itemData(r) == 14
         )
-        window._on_group_activated(row)
-        assert window.model.space_group == 14
-        assert window.ops_list.count() == 4
-        assert "operations: 4" in window.ops_header.text()
-        window.select_generated_atom(0)
-        assert "operation 1" in window.info_label.text()
-        assert window._op_highlight == 0
-        window._on_op_selected(1)
-        assert window._op_highlight == 1
-        assert len(window.scene._selection_indices) > 0
+        panel._on_group_activated(row)
+        assert panel.model.space_group == 14
+        assert panel.ops_list.count() == 4
+        assert "operations: 4" in panel.ops_header.text()
+        assert context.current_molecule.GetNumAtoms() == 12
+        panel.select_generated_atom(0)
+        assert "operation 1" in panel.info_label.text()
+        assert panel._op_highlight == 0
+        panel._on_op_selected(1)
+        assert panel._op_highlight == 1
+        assert len(panel.scene._selection_indices) > 0
+        assert SELECTION_NAME in plotter.renderer.actors
+        panel.elements_master.setChecked(True)
+        assert any(
+            name.startswith("cell_editor_element_") for name in overlay_names(plotter)
+        )
+        panel.elements_master.setChecked(False)
+        assert not any(
+            name.startswith("cell_editor_element_") for name in overlay_names(plotter)
+        )
     finally:
-        window.close()
+        panel.set_active(False)
+        panel.close()
+
+
+def test_drag_commit_writes_positions_once_with_one_checkpoint(app):
+    context, _mw, _plotter = make_rig(make_water_mol())
+    panel = make_panel(context)
+    try:
+        start_model_x = float(panel.model.positions[0][0])
+        host_mol = context.current_molecule
+        start_host_x = host_mol.GetConformer().GetAtomPosition(0).x
+        point = panel._current_display.cart[0]
+        x, y = qt_coords_for(point)
+        assert panel._press_event(StubEvent(x, y))
+        assert panel._move_event(StubEvent(x + FakeRenderer.SCALE, y))
+        moved_x = context.current_molecule.GetConformer().GetAtomPosition(0).x
+        assert moved_x == pytest.approx(start_host_x + 1.0)
+        assert context.checkpoints == 0
+        assert not context.modified
+        assert panel._release_event(StubEvent(x + FakeRenderer.SCALE, y))
+        assert context.checkpoints == 1
+        assert context.modified
+        assert float(panel.model.positions[0][0]) == pytest.approx(start_model_x + 1.0)
+        assert panel.model.can_undo
+        final_x = context.current_molecule.GetConformer().GetAtomPosition(0).x
+        assert final_x == pytest.approx(start_host_x + 1.0)
+    finally:
+        panel.set_active(False)
+        panel.close()
+
+
+def test_drag_escape_restores_positions_without_checkpoint(app):
+    context, _mw, _plotter = make_rig(make_water_mol())
+    panel = make_panel(context)
+    try:
+        start_model_x = float(panel.model.positions[0][0])
+        start_host_x = context.current_molecule.GetConformer().GetAtomPosition(0).x
+        point = panel._current_display.cart[0]
+        x, y = qt_coords_for(point)
+        assert panel._press_event(StubEvent(x, y))
+        assert panel._move_event(StubEvent(x + FakeRenderer.SCALE, y))
+        moved_x = context.current_molecule.GetConformer().GetAtomPosition(0).x
+        assert moved_x == pytest.approx(start_host_x + 1.0)
+        assert panel._escape_event()
+        restored_x = context.current_molecule.GetConformer().GetAtomPosition(0).x
+        assert restored_x == pytest.approx(start_host_x)
+        assert float(panel.model.positions[0][0]) == pytest.approx(start_model_x)
+        assert context.checkpoints == 0
+        assert not context.modified
+        assert not panel.model.can_undo
+    finally:
+        panel.set_active(False)
+        panel.close()
+
+
+def test_hiding_with_supercell_restores_unit_cell(app):
+    context, _mw, plotter = make_rig(make_water_mol())
+    panel = make_panel(context)
+    try:
+        panel.supercell_checkbox.setChecked(True)
+        panel.supercell_spinboxes["a"].setValue(2)
+        assert context.current_molecule.GetNumAtoms() == 6
+        panel.set_active(False)
+        assert context.current_molecule.GetNumAtoms() == 3
+        assert overlay_names(plotter) == set()
+    finally:
+        panel.close()
 
 
 def test_initialize_registers_menu_action(app):
@@ -168,4 +448,4 @@ def test_initialize_registers_menu_action(app):
     cell_editor.initialize(context)
     assert [path for path, _fn in context.menu_actions] == ["3D Edit/Cell Editor..."]
     assert cell_editor.PLUGIN_NAME == "Cell Editor"
-    assert cell_editor.PLUGIN_VERSION == "0.0.1"
+    assert cell_editor.PLUGIN_VERSION == "0.0.2"

@@ -124,3 +124,32 @@ def mol_from_model(model: EditorModel, source_mol=None):
         pass
     mol.SetProp(CELL_PROPERTY, cell_property_value(model.cell))
     return mol
+
+
+def _build_mol(elements, cart, bonds, cell):
+    editable = Chem.RWMol()
+    for element in elements:
+        editable.AddAtom(Chem.Atom(geometry.atomic_number(element)))
+    conformer = Chem.Conformer(len(elements))
+    for index, point in enumerate(cart):
+        conformer.SetAtomPosition(index, Chem.rdGeometry.Point3D(*map(float, point)))
+    editable.AddConformer(conformer, assignId=True)
+    for i, j, order in bonds:
+        editable.AddBond(int(i), int(j), _BOND_TYPES.get(int(order), Chem.BondType.SINGLE))
+    mol = editable.GetMol()
+    try:
+        Chem.SanitizeMol(mol)
+    except Exception:
+        pass
+    mol.SetProp(CELL_PROPERTY, cell_property_value(cell))
+    return mol
+
+
+def mol_from_supercell(model: EditorModel, repeats):
+    """Build the tiled supercell molecule for display in the host view.
+
+    The recorded cell is the supercell lattice, so the host and the other
+    cell tools see the structure exactly as displayed.
+    """
+    elements, cart, bonds = model.supercell(repeats)
+    return _build_mol(elements, cart, bonds, model.supercell_lattice(repeats))

@@ -1,18 +1,21 @@
-"""Main window of the Cell Editor plugin.
+"""Control panel of the Cell Editor plugin.
 
-Left: the tabbed control panel (Main / Edit / Structure Control / View).
-Right: an embedded PyVista view of the generated full cell.  Atoms can be
-dragged in the view: the drag moves the asymmetric-unit source atom (a
-whole multi-atom selection moves rigidly), updating the scene in place;
-the change is committed as a single undo entry on release and cancelled
-with Esc.
+The panel docks on the left side of the host's main window; all 3D work
+happens on the host's main 3D view.  The generated full cell is handed
+to the host as its current molecule and the plugin draws only overlay
+actors on the host plotter (see :mod:`.render`).  Atoms are dragged on
+the host view: an event filter on the host plotter widget forwards
+presses on atoms to the panel while the panel is visible, and passes
+everything else through to the host untouched.  A drag moves the
+asymmetric-unit source atom (a whole multi-atom selection moves
+rigidly), updating the host molecule's positions in place; the change
+is committed as a single undo entry on release and cancelled with Esc.
 """
 
 from __future__ import annotations
 
 import numpy as np
-from PySide6.QtCore import QSignalBlocker, Qt
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QEvent, QObject, QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -26,11 +29,9 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
-    QMainWindow,
     QMessageBox,
     QPushButton,
     QRadioButton,
-    QSizePolicy,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -38,68 +39,52 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from pyvistaqt import QtInteractor
 
 from . import cif_io, elements3d, geometry, host, symmetry
 from .dialogs import DeleteDialog, FitDialog, GroupOperationDialog, GroupPickingDialog
 from .model import DragSession, EditorModel
-from .render import SceneView
+from .render import HostScene
 
 _PICK_PIXEL_THRESHOLD = 24.0
 _CLICK_PIXEL_THRESHOLD = 4.0
 
 
-class _DragInteractor(QtInteractor):
-    """QtInteractor forwarding mouse and Escape events to window handlers."""
+class _PlotterEventFilter(QObject):
+    """Event filter on the host plotter widget forwarding input to the panel.
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.press_handler = None
-        self.move_handler = None
-        self.release_handler = None
-        self.escape_handler = None
+    Installed only while the panel is visible.  Events the panel handles
+    (a press on an atom, the moves and release of a drag, Esc during a
+    drag) are consumed, so the host's own interactor style never sees
+    them; everything else passes through untouched, leaving the host's
+    camera controls and click behaviour intact.  The host's own 3D
+    picking dialogs hook the same widget with an event filter the same
+    way.
+    """
 
-    def mouseDoubleClickEvent(self, event):
-        event.accept()
+    def __init__(self, panel):
+        super().__init__(panel)
+        self._panel = panel
 
-    def mousePressEvent(self, event):
-        if (
-            event.button() == Qt.MouseButton.LeftButton
-            and self.press_handler is not None
-            and self.press_handler(event)
-        ):
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event):
-        if self.move_handler is not None and self.move_handler(event):
-            event.accept()
-            return
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if (
-            event.button() == Qt.MouseButton.LeftButton
-            and self.release_handler is not None
-            and self.release_handler(event)
-        ):
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def keyPressEvent(self, event):
-        if (
-            event.key() == Qt.Key.Key_Escape
-            and self.escape_handler is not None
-            and self.escape_handler()
-        ):
-            event.accept()
-            return
-        super().keyPressEvent(event)
+    def eventFilter(self, watched, event):
+        try:
+            event_type = event.type()
+            if event_type in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+                if event.button() == Qt.MouseButton.LeftButton:
+                    return bool(self._panel._press_event(event))
+            elif event_type == QEvent.Type.MouseMove:
+                return bool(self._panel._move_event(event))
+            elif event_type == QEvent.Type.MouseButtonRelease:
+                if event.button() == Qt.MouseButton.LeftButton:
+                    return bool(self._panel._release_event(event))
+            elif event_type == QEvent.Type.KeyPress:
+                if event.key() == Qt.Key.Key_Escape:
+                    return bool(self._panel._escape_event())
+        except Exception:
+            return False
+        return False
 
 
-class CellEditorWindow(QMainWindow):
+class CellEditorPanel(QWidget):
     _EDIT_TAB_INDEX = 1
 
     def __init__(self, context=None, parent=None):
@@ -113,7 +98,6 @@ class CellEditorWindow(QMainWindow):
         self._op_highlight: int | None = None
         self._current_display = None
         self._edit_selected_idx: int | None = None
-        self._camera_state = None
         self._drag_session: DragSession | None = None
         self._drag_plane_point: np.ndarray | None = None
         self._drag_plane_normal: np.ndarray | None = None
@@ -121,13 +105,14 @@ class CellEditorWindow(QMainWindow):
         self._drag_press_xy: tuple[float, float] | None = None
         self._drag_atom: int | None = None
         self._drag_moved = False
-        self._saved_style = None
         self._pending_pick = None
+        self._active = False
+        self._filter_target = None
 
         self.setWindowTitle("Cell Editor")
-        self.setGeometry(100, 100, 1200, 800)
         self._build_ui()
-        self.scene = SceneView(self.plotter)
+        self.scene = HostScene(context)
+        self._filter = _PlotterEventFilter(self)
 
         mol = None
         if context is not None:
@@ -140,24 +125,22 @@ class CellEditorWindow(QMainWindow):
         else:
             self.set_model(EditorModel(name="structure"))
 
+    @property
+    def plotter(self):
+        return self.scene.plotter
+
     # ======================================================================
     # UI construction
     # ======================================================================
 
     def _build_ui(self) -> None:
-        main_widget = QWidget()
-        self.setCentralWidget(main_widget)
-        main_layout = QHBoxLayout(main_widget)
-
-        control_panel = QWidget()
-        control_layout = QVBoxLayout(control_panel)
-        control_panel.setMaximumWidth(380)
-        control_panel.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
-        control_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-        control_layout.setSpacing(6)
+        layout = QVBoxLayout(self)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        layout.setSpacing(6)
+        self.setMinimumWidth(300)
 
         self.control_tabs = QTabWidget()
-        control_layout.addWidget(self.control_tabs)
+        layout.addWidget(self.control_tabs)
         self.main_tab = self._new_tab("Main")
         self.edit_tab = self._new_tab("Edit")
         self.group_tab = self._new_tab("Structure Control")
@@ -170,22 +153,7 @@ class CellEditorWindow(QMainWindow):
 
         self.info_label = QLabel("")
         self.info_label.setWordWrap(True)
-        control_layout.addWidget(self.info_label)
-
-        QShortcut(QKeySequence.StandardKey.Undo, self, self.undo)
-        QShortcut(QKeySequence.StandardKey.Redo, self, self.redo)
-        main_layout.addWidget(control_panel)
-
-        self.plotter = _DragInteractor(main_widget)
-        self.plotter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.plotter.press_handler = self._press_event
-        self.plotter.move_handler = self._move_event
-        self.plotter.release_handler = self._release_event
-        self.plotter.escape_handler = self._escape_event
-        main_layout.addWidget(self.plotter)
-        self.plotter.set_background("#919191")
-        self.plotter.add_axes()
-        self.plotter.enable_parallel_projection()
+        layout.addWidget(self.info_label)
 
     def _new_tab(self, title: str) -> QWidget:
         tab = QWidget()
@@ -214,9 +182,9 @@ class CellEditorWindow(QMainWindow):
         lay.addWidget(self.apply_host_button)
 
         undo_row = QHBoxLayout()
-        self.undo_button = QPushButton("Undo (Ctrl+Z)")
+        self.undo_button = QPushButton("Undo")
         self.undo_button.clicked.connect(self.undo)
-        self.redo_button = QPushButton("Redo (Ctrl+Y)")
+        self.redo_button = QPushButton("Redo")
         self.redo_button.clicked.connect(self.redo)
         undo_row.addWidget(self.undo_button)
         undo_row.addWidget(self.redo_button)
@@ -495,7 +463,7 @@ class CellEditorWindow(QMainWindow):
         self.toggle_indices_button.clicked.connect(self.toggle_atom_indices)
         lay.addWidget(self.toggle_indices_button)
         self.reset_camera_button = QPushButton("Reset Camera")
-        self.reset_camera_button.clicked.connect(lambda: self.redraw(force_reset=True))
+        self.reset_camera_button.clicked.connect(self._reset_camera)
         lay.addWidget(self.reset_camera_button)
         cam_group = QWidget()
         cam_grid = QGridLayout(cam_group)
@@ -547,7 +515,79 @@ class CellEditorWindow(QMainWindow):
         self._sync_group_combo()
         self._build_ops_list()
         self._sync_undo_buttons()
-        self.redraw(force_reset=True)
+        self.redraw()
+
+    def set_active(self, active: bool) -> None:
+        """Sync the panel with its visibility in the host window.
+
+        Becoming visible installs the plotter event filter and pushes the
+        structure to the host view.  Hiding removes the filter and every
+        overlay actor; if a supercell was on display, the unit cell is
+        pushed back first so the host is never left holding the tiled
+        molecule.
+        """
+        active = bool(active)
+        if active == self._active:
+            return
+        self._active = active
+        if active:
+            self.scene.set_enabled(True)
+            self._install_filter()
+            if self.model is None:
+                mol = None
+                if self.context is not None:
+                    try:
+                        mol = self.context.current_molecule
+                    except Exception:
+                        mol = None
+                if mol is not None:
+                    self.set_model(host.model_from_mol(mol), source_mol=mol)
+                else:
+                    self.set_model(EditorModel(name="structure"))
+                return
+            self.redraw()
+            return
+        if self._drag_session is not None:
+            session = self._drag_session
+            self._drag_session = None
+            session.cancel()
+            display = self.model.generated()
+            self._current_display = display
+            self.scene.set_display(display.elements, display.cart, self.model.cell)
+            self.scene.write_positions(display.cart)
+            self._drag_atom = None
+            self._drag_moved = False
+        self._pending_pick = None
+        self._remove_filter()
+        self.scene.set_enabled(False)
+        if self.model is not None and self._supercell_active():
+            display = self.model.generated()
+            mol = host.mol_from_model(self.model, source_mol=self._source_mol)
+            self._source_mol = mol
+            self._current_display = display
+            self.scene.push_structure(mol, display.elements, display.cart, self.model.cell)
+        self.scene.clear_overlays()
+
+    def _install_filter(self) -> None:
+        if self._filter_target is not None:
+            return
+        target = self.scene.filter_target()
+        if target is None:
+            return
+        try:
+            target.installEventFilter(self._filter)
+            self._filter_target = target
+        except Exception:
+            self._filter_target = None
+
+    def _remove_filter(self) -> None:
+        target, self._filter_target = self._filter_target, None
+        if target is None:
+            return
+        try:
+            target.removeEventFilter(self._filter)
+        except Exception:
+            pass
 
     def load_from_host(self) -> None:
         if self.context is None:
@@ -564,6 +604,8 @@ class CellEditorWindow(QMainWindow):
         mol = host.mol_from_model(self.model, source_mol=self._source_mol)
         self.context.current_molecule = mol
         self._source_mol = mol
+        if self._active:
+            self.scene.refresh_overlays()
         try:
             self.context.push_undo_checkpoint()
             self.context.mark_project_modified()
@@ -571,6 +613,15 @@ class CellEditorWindow(QMainWindow):
         except Exception:
             pass
         self.info_label.setText("Applied the full cell to MoleditPy.")
+
+    def _notify_host_changed(self) -> None:
+        if self.context is None:
+            return
+        try:
+            self.context.push_undo_checkpoint()
+            self.context.mark_project_modified()
+        except Exception:
+            pass
 
     # ======================================================================
     # Scene
@@ -585,37 +636,52 @@ class CellEditorWindow(QMainWindow):
         return tuple(int(self.supercell_spinboxes[axis].value()) for axis in ("a", "b", "c"))
 
     def redraw(self, force_reset: bool = False) -> None:
+        # The host owns the camera now; force_reset is accepted for the
+        # call sites that used to reframe the plugin's own view and is
+        # otherwise ignored.
         if self.model is None:
             return
         if self._supercell_active():
-            elements, cart, bonds = self.model.supercell(self._repeats())
+            elements, cart, _bonds = self.model.supercell(self._repeats())
             self._current_display = None
-            box_cell = self.model.cell
         else:
             display = self.model.generated()
             self._current_display = display
             elements, cart = display.elements, display.cart
-            bonds = self.model.display_bonds(display)
-            box_cell = self.model.cell
-        if not force_reset and self.plotter.camera:
-            self._camera_state = self.plotter.camera.copy()
-        self.scene.build(
-            elements, cart, bonds, box_cell,
-            show_labels=self.show_atom_indices and not self._supercell_active(),
-            selection=(),
+        self.scene.set_labels_enabled(
+            self.show_atom_indices and not self._supercell_active()
         )
-        if force_reset or self._camera_state is None:
-            self.plotter.reset_camera()
-            centre = box_cell.sum(axis=0) / 2.0
-            self.plotter.camera.focal_point = centre
-            self._camera_state = None
+        if self._active:
+            if self._supercell_active():
+                mol = host.mol_from_supercell(self.model, self._repeats())
+            else:
+                mol = host.mol_from_model(self.model, source_mol=self._source_mol)
+            self._source_mol = mol
+            self.scene.push_structure(mol, elements, cart, self.model.cell)
         else:
-            self.plotter.camera = self._camera_state
+            self.scene.set_display(elements, cart, self.model.cell)
         self._refresh_highlights()
         self._refresh_elements()
         if self.control_tabs.currentIndex() == self._EDIT_TAB_INDEX:
             self._refresh_atom_table()
         self._update_summary()
+
+    def _reset_camera(self) -> None:
+        context = self.context
+        if context is not None:
+            reset = getattr(context, "reset_3d_camera", None)
+            if callable(reset):
+                try:
+                    reset()
+                    return
+                except Exception:
+                    pass
+        plotter = self.scene.plotter
+        if plotter is not None:
+            try:
+                plotter.reset_camera()
+            except Exception:
+                pass
 
     def _update_summary(self) -> None:
         if self.model is None:
@@ -917,7 +983,7 @@ class CellEditorWindow(QMainWindow):
         self.picking_callback = None
 
     # ======================================================================
-    # Picking and dragging
+    # Picking and dragging on the host view
     # ======================================================================
 
     def _world_to_display(self, point):
@@ -965,10 +1031,21 @@ class CellEditorWindow(QMainWindow):
 
     def _event_xy(self, event):
         pos = event.position()
-        return pos.x(), self.plotter.height() - pos.y()
+        plotter = self.scene.plotter
+        height = plotter.height() if plotter is not None else 0
+        scale = 1.0
+        if plotter is not None:
+            try:
+                scale = float(plotter.devicePixelRatioF())
+            except Exception:
+                scale = 1.0
+        return pos.x() * scale, (height - pos.y()) * scale
 
     def _press_event(self, event) -> bool:
         if self.model is None or self._current_display is None:
+            return False
+        plotter = self.scene.plotter
+        if plotter is None:
             return False
         x, y = self._event_xy(event)
         gen = self._pick_display(x, y)
@@ -982,7 +1059,7 @@ class CellEditorWindow(QMainWindow):
             indices = list(self._selection_au)
         else:
             indices = [source]
-        camera = self.plotter.camera
+        camera = plotter.camera
         normal = np.asarray(camera.focal_point, dtype=float) - np.asarray(camera.position, dtype=float)
         if float(np.linalg.norm(normal)) < 1e-12:
             return False
@@ -996,7 +1073,10 @@ class CellEditorWindow(QMainWindow):
         self._drag_press_xy = (x, y)
         self._drag_atom = gen
         self._drag_moved = False
-        self._set_camera_enabled(False)
+        try:
+            plotter.setFocus(Qt.FocusReason.MouseFocusReason)
+        except Exception:
+            pass
         return True
 
     def _move_event(self, event) -> bool:
@@ -1032,13 +1112,14 @@ class CellEditorWindow(QMainWindow):
         if session is None:
             return False
         self._drag_session = None
-        self._set_camera_enabled(True)
         if self._drag_moved:
             session.commit()
-            self._current_display = self.model.generated()
+            display = self.model.generated()
+            self._current_display = display
+            self.scene.set_display(display.elements, display.cart, self.model.cell)
+            self.scene.finish_drag()
+            self._notify_host_changed()
             self._sync_undo_buttons()
-            if self.show_atom_indices:
-                self.scene._draw_labels()
             if self.control_tabs.currentIndex() == self._EDIT_TAB_INDEX:
                 self._refresh_atom_table()
         else:
@@ -1058,12 +1139,11 @@ class CellEditorWindow(QMainWindow):
             return False
         self._drag_session = None
         session.cancel()
-        self._set_camera_enabled(True)
         display = self.model.generated()
-        moved = np.nonzero(np.isin(display.source, np.array(session.indices)))[0]
-        self.scene.update_positions(display.cart, moved)
-        if self.show_atom_indices:
-            self.scene._draw_labels()
+        self._current_display = display
+        self.scene.set_display(display.elements, display.cart, self.model.cell)
+        self.scene.write_positions(display.cart)
+        self.scene.finish_drag()
         self._drag_atom = None
         self._drag_moved = False
         return True
@@ -1076,21 +1156,6 @@ class CellEditorWindow(QMainWindow):
             self.picking_callback(int(display.source[gen_index]))
         else:
             self.select_generated_atom(gen_index)
-
-    def _set_camera_enabled(self, enabled: bool) -> None:
-        try:
-            import vtk
-
-            interactor = self.plotter.GetInteractor()
-            if enabled:
-                if self._saved_style is not None:
-                    interactor.SetInteractorStyle(self._saved_style)
-                    self._saved_style = None
-            else:
-                self._saved_style = interactor.GetInteractorStyle()
-                interactor.SetInteractorStyle(vtk.vtkInteractorStyle())
-        except Exception:
-            pass
 
     def _on_edit_atom_picked(self, au_index: int) -> None:
         if self.model is None or not 0 <= au_index < len(self.model):
@@ -1499,6 +1564,9 @@ class CellEditorWindow(QMainWindow):
     def set_camera_along_axis(self, label: str) -> None:
         if self.model is None:
             return
+        plotter = self.scene.plotter
+        if plotter is None:
+            return
         cell = self.model.cell
         a, b, c = cell
         volume = float(np.dot(a, np.cross(b, c)))
@@ -1520,8 +1588,8 @@ class CellEditorWindow(QMainWindow):
         up = up_vec / np.linalg.norm(up_vec)
         centre = cell.sum(axis=0) / 2.0
         distance = max(float(np.linalg.norm(a)), float(np.linalg.norm(b)), float(np.linalg.norm(c))) * 3.0
-        camera = self.plotter.camera
+        camera = plotter.camera
         camera.focal_point = centre
         camera.position = centre + direction * distance
         camera.up = up
-        self.plotter.render()
+        plotter.render()
