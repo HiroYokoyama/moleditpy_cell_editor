@@ -12,14 +12,14 @@ the layout as it is.  The menu action toggles the panel.
 """
 
 PLUGIN_NAME = "Cell Editor"
-PLUGIN_VERSION = "0.1.1"
+PLUGIN_VERSION = "0.1.2"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Edit the current molecule as a crystal: cell parameters, space-group "
     "symmetry, symmetry operations and elements, and direct atom dragging."
 )
 PLUGIN_LICENSE = "GPL-3.0-or-later"
-PLUGIN_TAGS = ["Structure", "Utility"]
+PLUGIN_TAGS = ["Utility"]
 PLUGIN_DEPENDENCIES = ["spglib"]
 PLUGIN_SUPPORTED_MOLEDITPY_VERSION = ">=5.0.0, <6.0.0"
 
