@@ -43,11 +43,23 @@ def cell_from_property(mol) -> Optional[np.ndarray]:
     try:
         payload = json.loads(mol.GetProp(CELL_PROPERTY))
         lattice = np.asarray(payload["lattice"], dtype=float)
+        if "origin" in payload:
+            origin = np.asarray(payload["origin"], dtype=float)
+            if origin.shape != (3,) or not np.isfinite(origin).all():
+                return None
+        if "pbc" in payload:
+            pbc = payload["pbc"]
+            if (
+                not isinstance(pbc, (list, tuple))
+                or len(pbc) != 3
+                or not all(isinstance(axis, bool) for axis in pbc)
+            ):
+                return None
     except (ValueError, KeyError, TypeError):
         return None
     if lattice.shape != (3, 3) or not np.isfinite(lattice).all():
         return None
-    if abs(float(np.linalg.det(lattice))) < 1e-9:
+    if abs(float(np.linalg.det(lattice))) < 1e-6:
         return None
     return lattice
 

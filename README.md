@@ -2,7 +2,7 @@
 
 A MoleditPy plugin for editing the current molecule as a crystal: unit-cell
 parameters, space-group symmetry, and direct manipulation of atoms.
-Version 0.2.0.
+Version 0.3.0.
 
 A MoleditPy plugin port of CelleditPy, Hiro Yokoyama's crystal cell editor.
 
