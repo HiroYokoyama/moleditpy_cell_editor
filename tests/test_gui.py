@@ -7,7 +7,7 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pyvistaqt")
 
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtWidgets import QMainWindow, QWidget
+from PySide6.QtWidgets import QMainWindow, QSplitter, QWidget
 from rdkit import Chem
 
 from cell_editor import host
@@ -130,10 +130,35 @@ class FakeViewManager:
         self.draw_calls += 1
 
 
+class FakeInitManager:
+    def __init__(self, splitter):
+        self.splitter = splitter
+
+
+class FakeUIManager:
+    """Mirrors the host's UIManager 2D-panel handling (ui/ui_manager.py)."""
+
+    def __init__(self, host):
+        self.host = host
+
+    def minimize_2d_panel(self):
+        sizes = self.host.init_manager.splitter.sizes()
+        if sizes and sizes[0] > 0:
+            self.host.init_manager.splitter.setSizes([0, sum(sizes)])
+
+
 class FakeMainWindow(QMainWindow):
-    def __init__(self, plotter):
+    def __init__(self, plotter, with_2d_editor=True):
         super().__init__()
         self.view_3d_manager = FakeViewManager(plotter)
+        if with_2d_editor:
+            splitter = QSplitter(Qt.Orientation.Horizontal)
+            splitter.addWidget(QWidget())
+            splitter.addWidget(QWidget())
+            splitter.setSizes([600, 600])
+            self.setCentralWidget(splitter)
+            self.init_manager = FakeInitManager(splitter)
+            self.ui_manager = FakeUIManager(self)
 
 
 class FakeContext:
@@ -205,9 +230,9 @@ def make_water_mol(cell=None):
     return result
 
 
-def make_rig(mol):
+def make_rig(mol, with_2d_editor=True):
     plotter = FakePlotter()
-    main_window = FakeMainWindow(plotter)
+    main_window = FakeMainWindow(plotter, with_2d_editor=with_2d_editor)
     context = FakeContext(mol, main_window=main_window, plotter=plotter)
     return context, main_window, plotter
 
@@ -266,17 +291,20 @@ def test_panel_initializes_cell_from_property(app):
         panel.close()
 
 
-def test_launch_docks_left_pushes_structure_and_overlays(app):
+def test_launch_docks_right_pushes_structure_and_overlays(app):
     import cell_editor
 
     context, main_window, plotter = make_rig(make_water_mol())
     main_window.show()
+    splitter = main_window.init_manager.splitter
+    assert splitter.sizes()[0] > 0
     cell_editor.initialize(context)
     launch = context.menu_actions[0][1]
     dock = launch()
     try:
         assert context.windows[cell_editor._WINDOW_ID] is dock
-        assert main_window.dockWidgetArea(dock) == Qt.DockWidgetArea.LeftDockWidgetArea
+        assert main_window.dockWidgetArea(dock) == Qt.DockWidgetArea.RightDockWidgetArea
+        assert splitter.sizes()[0] == 0
         panel = dock.widget()
         assert panel._active
         mol = context.current_molecule
@@ -300,15 +328,43 @@ def test_launch_toggle_hides_panel_and_removes_overlays(app):
     launch = context.menu_actions[0][1]
     dock = launch()
     try:
+        splitter = main_window.init_manager.splitter
+        sizes_open = splitter.sizes()
+        assert sizes_open[0] == 0
         assert overlay_names(plotter)
         assert launch() is dock
         assert not dock.isVisible()
+        assert splitter.sizes() == sizes_open
         assert overlay_names(plotter) == set()
         assert [entry for entry, _f in plotter.filter_log] == ["install", "remove"]
         assert launch() is dock
         assert dock.isVisible()
+        assert splitter.sizes() == sizes_open
         assert overlay_names(plotter)
         assert [entry for entry, _f in plotter.filter_log] == ["install", "remove", "install"]
+    finally:
+        main_window.close()
+
+
+def test_launch_without_2d_editor_still_works(app):
+    import cell_editor
+
+    context, main_window, plotter = make_rig(make_water_mol(), with_2d_editor=False)
+    main_window.show()
+    cell_editor.initialize(context)
+    launch = context.menu_actions[0][1]
+    dock = launch()
+    try:
+        assert main_window.dockWidgetArea(dock) == Qt.DockWidgetArea.RightDockWidgetArea
+        panel = dock.widget()
+        assert panel._active
+        assert overlay_names(plotter)
+        assert launch() is dock
+        assert not dock.isVisible()
+        assert overlay_names(plotter) == set()
+        assert launch() is dock
+        assert dock.isVisible()
+        assert overlay_names(plotter)
     finally:
         main_window.close()
 
@@ -448,4 +504,4 @@ def test_initialize_registers_menu_action(app):
     cell_editor.initialize(context)
     assert [path for path, _fn in context.menu_actions] == ["3D Edit/Cell Editor..."]
     assert cell_editor.PLUGIN_NAME == "Cell Editor"
-    assert cell_editor.PLUGIN_VERSION == "0.0.2"
+    assert cell_editor.PLUGIN_VERSION == "0.1.0"

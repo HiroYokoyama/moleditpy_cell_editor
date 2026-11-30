@@ -1,6 +1,6 @@
 """Control panel of the Cell Editor plugin.
 
-The panel docks on the left side of the host's main window; all 3D work
+The panel docks on the right side of the host's main window; all 3D work
 happens on the host's main 3D view.  The generated full cell is handed
 to the host as its current molecule and the plugin draws only overlay
 actors on the host plotter (see :mod:`.render`).  Atoms are dragged on
@@ -520,8 +520,9 @@ class CellEditorPanel(QWidget):
     def set_active(self, active: bool) -> None:
         """Sync the panel with its visibility in the host window.
 
-        Becoming visible installs the plotter event filter and pushes the
-        structure to the host view.  Hiding removes the filter and every
+        Becoming visible minimizes the host's 2D editor, installs the
+        plotter event filter and pushes the structure to the host view.
+        Hiding removes the filter and every
         overlay actor; if a supercell was on display, the unit cell is
         pushed back first so the host is never left holding the tiled
         molecule.
@@ -531,6 +532,7 @@ class CellEditorPanel(QWidget):
             return
         self._active = active
         if active:
+            self._minimize_host_2d_editor()
             self.scene.set_enabled(True)
             self._install_filter()
             if self.model is None:
@@ -567,6 +569,22 @@ class CellEditorPanel(QWidget):
             self._current_display = display
             self.scene.push_structure(mol, display.elements, display.cart, self.model.cell)
         self.scene.clear_overlays()
+
+    def _minimize_host_2d_editor(self) -> None:
+        if self.context is None:
+            return
+        try:
+            main_window = self.context.get_main_window()
+        except Exception:
+            return
+        ui_manager = getattr(main_window, "ui_manager", None)
+        minimize = getattr(ui_manager, "minimize_2d_panel", None)
+        if not callable(minimize):
+            return
+        try:
+            minimize()
+        except Exception:
+            pass
 
     def _install_filter(self) -> None:
         if self._filter_target is not None:

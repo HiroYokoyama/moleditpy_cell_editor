@@ -2,16 +2,19 @@
 
 A MoleditPy plugin for editing the current molecule as a crystal: unit-cell
 parameters, space-group symmetry, and direct manipulation of atoms.
-Version 0.0.2.
+Version 0.1.0.
 
 A MoleditPy plugin port of CelleditPy, Hiro Yokoyama's crystal cell editor.
 
 ## How it sits in MoleditPy
 
-The editor is a panel docked on the **left side of the MoleditPy main
+The editor is a panel docked on the **right side of the MoleditPy main
 window** (open it from **3D Edit > Cell Editor...**; the menu action toggles
-the panel). It has no 3D view of its own: all editing happens in the host's
-main 3D view. The generated full cell is handed to the host as its current
+the panel). Opening the panel also minimizes the host's 2D editor so the
+3D view gets the room; closing the panel leaves the 2D editor minimized
+(bring it back with the host's own 2D panel toggle). It has no 3D view of
+its own: all editing happens in the host's main 3D view. The generated
+full cell is handed to the host as its current
 molecule, so the host renders it with its usual styles; the panel only adds
 overlay actors on the host plotter — the cell box with a/b/c labels,
 symmetry elements, atom-index labels and selection highlights — and removes

@@ -1,16 +1,18 @@
 """Cell Editor plugin for MoleditPy.
 
-Docks a crystal cell editor panel on the left side of the main window:
+Docks a crystal cell editor panel on the right side of the main window:
 cell parameters, space-group symmetry with an asymmetric-unit model,
 symmetry operations and elements, supercell display, and direct atom
 dragging.  Editing happens in the host's main 3D view -- the generated
 full cell is handed to the host as its current molecule, with the cell
 recorded in the ``moleditpy_cell`` property, and the panel only adds
-overlay actors on the host plotter.  The menu action toggles the panel.
+overlay actors on the host plotter.  Opening the panel minimizes the
+host's 2D editor so the 3D view gets the room; closing the panel leaves
+the layout as it is.  The menu action toggles the panel.
 """
 
 PLUGIN_NAME = "Cell Editor"
-PLUGIN_VERSION = "0.0.2"
+PLUGIN_VERSION = "0.1.0"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Edit the current molecule as a crystal: cell parameters, space-group "
@@ -68,7 +70,7 @@ def _launch(context):
     dock = QDockWidget("Cell Editor", main_window)
     dock.setObjectName(_DOCK_OBJECT_NAME)
     dock.setWidget(panel)
-    main_window.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
+    main_window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
     try:
         main_window.resizeDocks([dock], [_PANEL_WIDTH], Qt.Orientation.Horizontal)
     except Exception:
