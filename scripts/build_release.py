@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the plugin ZIP asset for a release.
 
-Usage: python scripts/build_release.py --version 0.1.2 [--out dist]
+Usage: python scripts/build_release.py --version 0.2.0 [--out dist]
 
 Creates ``cell_editor_<version>.zip`` containing the plugin
 package plus README.md and LICENSE/COPYING when present at the repo root.

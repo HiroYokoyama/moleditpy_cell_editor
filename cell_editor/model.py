@@ -161,6 +161,22 @@ class EditorModel:
     def supercell_lattice(self, repeats: Sequence[int]) -> np.ndarray:
         return self.cell * np.array([float(v) for v in repeats])[:, None]
 
+    def apply_supercell(self, repeats: Sequence[int]) -> None:
+        """Replace the model with its tiled supercell as a new P 1 cell.
+
+        The generated atoms become the asymmetric unit of the supercell
+        lattice, with the distance-detected bonds of the tiled structure.
+        """
+        elements, cart, bonds = self.supercell(repeats)
+        lattice = self.supercell_lattice(repeats)
+        self.elements = list(elements)
+        self.positions = np.asarray(cart, dtype=float).reshape(-1, 3)
+        self.bonds = [
+            (min(i, j), max(i, j), int(order)) for i, j, order in bonds if i != j
+        ]
+        self.cell = lattice
+        self.space_group = 1
+
     # -- cell and group -------------------------------------------------------
 
     def set_cell_parameters(self, lengths, angles) -> None:

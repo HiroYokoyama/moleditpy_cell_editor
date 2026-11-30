@@ -47,6 +47,7 @@ from .render import HostScene
 
 _PICK_PIXEL_THRESHOLD = 24.0
 _CLICK_PIXEL_THRESHOLD = 4.0
+_APPLY_SUPERCELL_ATOM_LIMIT = 10000
 
 
 class _PlotterEventFilter(QObject):
@@ -293,6 +294,10 @@ class CellEditorPanel(QWidget):
         self.supercell_checkbox = QCheckBox("Show Supercell")
         self.supercell_checkbox.setChecked(False)
         sc_grid.addWidget(self.supercell_checkbox, 1, 0, 1, 6)
+        self.apply_supercell_button = QPushButton("Apply Supercell as New Cell")
+        self.apply_supercell_button.setEnabled(False)
+        self.apply_supercell_button.clicked.connect(self.apply_supercell_as_cell)
+        sc_grid.addWidget(self.apply_supercell_button, 2, 0, 1, 6)
         lay.addWidget(sc_group)
         self.supercell_checkbox.stateChanged.connect(self._on_supercell_changed)
         for sb in self.supercell_spinboxes.values():
@@ -515,6 +520,7 @@ class CellEditorPanel(QWidget):
         self._sync_group_combo()
         self._build_ops_list()
         self._sync_undo_buttons()
+        self.apply_supercell_button.setEnabled(self._supercell_active())
         self.redraw()
 
     def set_active(self, active: bool) -> None:
@@ -994,8 +1000,39 @@ class CellEditorPanel(QWidget):
             self.picking_callback = None
 
     def _on_supercell_changed(self, _value=None) -> None:
+        self.apply_supercell_button.setEnabled(self._supercell_active())
         if self.model is not None:
             self.redraw()
+
+    def apply_supercell_as_cell(self) -> None:
+        if self.model is None or not self._supercell_active():
+            return
+        repeats = self._repeats()
+        count = (
+            len(self.model.generated().elements)
+            * repeats[0] * repeats[1] * repeats[2]
+        )
+        if count > _APPLY_SUPERCELL_ATOM_LIMIT:
+            self.info_label.setText(
+                f"Supercell would have {count} atoms, over the "
+                f"{_APPLY_SUPERCELL_ATOM_LIMIT} atom limit; not applied."
+            )
+            return
+        self.model.push_undo()
+        self.model.apply_supercell(repeats)
+        self._source_mol = None
+        with QSignalBlocker(self.supercell_checkbox):
+            self.supercell_checkbox.setChecked(False)
+        for sb in self.supercell_spinboxes.values():
+            with QSignalBlocker(sb):
+                sb.setValue(1)
+        self.apply_supercell_button.setEnabled(False)
+        self._after_restore()
+        self._notify_host_changed()
+        self.info_label.setText(
+            f"Applied the {repeats[0]}x{repeats[1]}x{repeats[2]} supercell "
+            f"as the new cell: {len(self.model)} atoms in P 1."
+        )
 
     def _disable_picking(self) -> None:
         self.picking_callback = None

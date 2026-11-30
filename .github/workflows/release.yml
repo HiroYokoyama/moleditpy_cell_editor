@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 0.1.2 — without leading v)'
+        description: 'Release version (e.g. 0.2.0 — without leading v)'
         required: true
   push:
     tags:

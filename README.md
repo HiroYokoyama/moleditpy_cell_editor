@@ -2,7 +2,7 @@
 
 A MoleditPy plugin for editing the current molecule as a crystal: unit-cell
 parameters, space-group symmetry, and direct manipulation of atoms.
-Version 0.1.2.
+Version 0.2.0.
 
 A MoleditPy plugin port of CelleditPy, Hiro Yokoyama's crystal cell editor.
 
@@ -57,7 +57,11 @@ behaves exactly as before.
   cell-axis, Cartesian or two-atom manual rotation axes).
 - **Supercell display** — tile the cell na x nb x nc in the main view
   (display only; editing still acts on the unit cell). Hiding the panel
-  while a supercell is shown puts the unit cell back.
+  while a supercell is shown puts the unit cell back. **Apply Supercell
+  as New Cell** commits the tiled structure as the new working cell
+  instead: the tiled atoms become the asymmetric unit of the supercell
+  lattice in P 1, as a single undoable step (refused above 10,000
+  atoms).
 - **CIF I/O** — load CIF files (cell, sites in fractional or Cartesian form,
   space group by number, name, or symmetry-operation loop) and save CIF with
   the space group, its operation loop and the asymmetric-unit sites.

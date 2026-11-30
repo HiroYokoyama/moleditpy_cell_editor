@@ -6,12 +6,12 @@ import pytest
 pytest.importorskip("PySide6")
 pytest.importorskip("pyvistaqt")
 
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QPointF, QSignalBlocker, Qt
 from PySide6.QtWidgets import QMainWindow, QSplitter, QWidget
 from rdkit import Chem
 
 from cell_editor import host
-from cell_editor.model import DragSession
+from cell_editor.model import DragSession, EditorModel
 from cell_editor.render import (
     BOX_LINE_NAME,
     BOX_ORIGIN_NAME,
@@ -497,6 +497,69 @@ def test_hiding_with_supercell_restores_unit_cell(app):
         panel.close()
 
 
+def test_apply_supercell_as_new_cell(app):
+    context, _mw, _plotter = make_rig(make_water_mol(cell=np.eye(3) * 10.0))
+    panel = make_panel(context)
+    try:
+        assert not panel.apply_supercell_button.isEnabled()
+        panel.supercell_checkbox.setChecked(True)
+        assert not panel.apply_supercell_button.isEnabled()
+        panel.supercell_spinboxes["a"].setValue(2)
+        assert panel.apply_supercell_button.isEnabled()
+        assert context.current_molecule.GetNumAtoms() == 6
+        assert context.checkpoints == 0
+        panel.apply_supercell_button.click()
+        assert len(panel.model) == 6
+        assert panel.model.space_group == 1
+        lengths, _angles = panel.model.cell_parameters()
+        assert lengths == pytest.approx((20.0, 10.0, 10.0))
+        assert panel.param_inputs["a"].value() == pytest.approx(20.0)
+        mol = context.current_molecule
+        assert mol.GetNumAtoms() == 6
+        payload = json.loads(mol.GetProp(host.CELL_PROPERTY))
+        assert np.array(payload["lattice"]) == pytest.approx(
+            np.array([[20.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]])
+        )
+        assert context.checkpoints == 1
+        assert context.modified
+        assert panel.model.can_undo
+        for sb in panel.supercell_spinboxes.values():
+            assert sb.value() == 1
+        assert not panel.supercell_checkbox.isChecked()
+        assert not panel.apply_supercell_button.isEnabled()
+        assert "Asymmetric unit: 6 atoms" in panel.summary_label.text()
+    finally:
+        panel.set_active(False)
+        panel.close()
+
+
+def test_apply_supercell_over_atom_limit_is_refused(app):
+    context, _mw, _plotter = make_rig(make_water_mol())
+    panel = make_panel(context)
+    try:
+        positions = np.array([[float(i), 0.0, 0.0] for i in range(11)])
+        big = EditorModel(
+            elements=["H"] * 11, positions=positions, cell=np.eye(3) * 20.0
+        )
+        panel.set_model(big)
+        with QSignalBlocker(panel.supercell_checkbox):
+            panel.supercell_checkbox.setChecked(True)
+        for sb in panel.supercell_spinboxes.values():
+            with QSignalBlocker(sb):
+                sb.setValue(10)
+        assert panel._supercell_active()
+        panel.apply_supercell_as_cell()
+        assert len(panel.model) == 11
+        assert panel.model.cell == pytest.approx(np.eye(3) * 20.0)
+        assert not panel.model.can_undo
+        assert "10000" in panel.info_label.text()
+        assert panel.supercell_spinboxes["a"].value() == 10
+        assert panel.supercell_checkbox.isChecked()
+    finally:
+        panel.set_active(False)
+        panel.close()
+
+
 def test_initialize_registers_menu_action(app):
     import cell_editor
 
@@ -504,4 +567,4 @@ def test_initialize_registers_menu_action(app):
     cell_editor.initialize(context)
     assert [path for path, _fn in context.menu_actions] == ["3D Edit/Cell Editor..."]
     assert cell_editor.PLUGIN_NAME == "Cell Editor"
-    assert cell_editor.PLUGIN_VERSION == "0.1.2"
+    assert cell_editor.PLUGIN_VERSION == "0.2.0"

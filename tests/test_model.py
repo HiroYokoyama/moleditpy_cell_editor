@@ -168,6 +168,50 @@ def test_symmetry_drag_source_mapping():
     assert restored.cart == pytest.approx(display.cart)
 
 
+def test_apply_supercell_water():
+    model = water_model()
+    before = model.snapshot()
+    model.push_undo()
+    model.apply_supercell((2, 1, 1))
+    assert len(model) == 6
+    assert model.elements == ["O", "H", "H", "O", "H", "H"]
+    assert model.space_group == 1
+    lengths, angles = model.cell_parameters()
+    assert lengths == pytest.approx((20.0, 10.0, 10.0))
+    assert angles == pytest.approx((90.0, 90.0, 90.0))
+    assert model.positions[3] == pytest.approx(before["positions"][0] + [10.0, 0.0, 0.0])
+    assert sorted(model.bonds) == [(0, 1, 1), (0, 2, 1), (3, 4, 1), (3, 5, 1)]
+    assert model.undo()
+    assert model.elements == before["elements"]
+    assert model.positions == pytest.approx(before["positions"])
+    assert model.bonds == before["bonds"]
+    assert model.cell == pytest.approx(before["cell"])
+    assert model.space_group == before["space_group"]
+
+
+def test_apply_supercell_symmetry_group():
+    pytest.importorskip("spglib")
+    model = EditorModel(
+        elements=["Na", "Cl"],
+        positions=np.array([[0.0, 0.0, 0.0], [2.82, 2.82, 2.82]]),
+        cell=np.eye(3) * 5.64,
+        space_group=225,
+    )
+    assert len(model.generated().elements) == 8
+    before = model.snapshot()
+    model.push_undo()
+    model.apply_supercell((1, 1, 2))
+    assert len(model) == 16
+    assert model.space_group == 1
+    lengths, _angles = model.cell_parameters()
+    assert lengths == pytest.approx((5.64, 5.64, 11.28))
+    assert model.undo()
+    assert len(model) == 2
+    assert model.space_group == 225
+    assert model.positions == pytest.approx(before["positions"])
+    assert model.cell == pytest.approx(before["cell"])
+
+
 def test_display_bonds_symmetry_detected():
     pytest.importorskip("spglib")
     model = EditorModel(
