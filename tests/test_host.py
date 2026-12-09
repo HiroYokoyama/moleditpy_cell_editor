@@ -79,3 +79,21 @@ def test_malformed_origin_is_rejected():
 def test_shifted_origin_is_accepted():
     cell = host.cell_from_property(_mol(_record(origin=[-24.8, -24.9, -24.5])))
     assert cell == pytest.approx(np.array(LATTICE))
+
+
+def test_written_records_are_version_1():
+    assert json.loads(host.cell_property_value(np.diag([5.0, 5.0, 5.0])))["version"] == 1
+
+
+def test_version_1_and_unversioned_records_are_read():
+    assert host.cell_from_property(_mol(_record(version=1))) is not None
+    assert host.cell_from_property(_mol(_record())) is not None
+
+
+@pytest.mark.parametrize("version", [2, 0, "1", 1.0, True, None])
+def test_other_record_versions_are_refused(version):
+    assert host.cell_from_property(_mol(_record(version=version))) is None
+
+
+def test_a_non_object_record_is_refused():
+    assert host.cell_from_property(_mol(raw="[1, 2, 3]")) is None

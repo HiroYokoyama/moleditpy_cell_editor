@@ -30,6 +30,7 @@ _BOND_TYPES = {1: Chem.BondType.SINGLE, 2: Chem.BondType.DOUBLE, 3: Chem.BondTyp
 def cell_property_value(cell) -> str:
     lattice = np.round(np.asarray(cell, dtype=float), 8)
     payload = {
+        "version": 1,
         "lattice": lattice.tolist(),
         "origin": [0, 0, 0],
         "pbc": [True, True, True],
@@ -37,11 +38,19 @@ def cell_property_value(cell) -> str:
     return json.dumps(payload, separators=(",", ":"))
 
 
+def _cell_version_ok(record) -> bool:
+    """True for a ``moleditpy_cell`` record of version 1 (no ``version`` means 1)."""
+    version = record.get("version", 1)
+    return type(version) is int and version == 1
+
+
 def cell_from_property(mol) -> Optional[np.ndarray]:
     if mol is None or not mol.HasProp(CELL_PROPERTY):
         return None
     try:
         payload = json.loads(mol.GetProp(CELL_PROPERTY))
+        if not isinstance(payload, dict) or not _cell_version_ok(payload):
+            return None
         lattice = np.asarray(payload["lattice"], dtype=float)
         if "origin" in payload:
             origin = np.asarray(payload["origin"], dtype=float)
