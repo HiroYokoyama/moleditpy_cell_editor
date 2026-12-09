@@ -1,0 +1,17 @@
+{
+  "source": "cell_editor/__init__.py",
+  "title": "Cell Editor",
+  "package": "cell_editor",
+  "archive": "cell_editor_{version}.zip",
+  "assets": [
+    "cell_editor_{version}.zip"
+  ],
+  "include": [
+    "README.md",
+    "LICENSE"
+  ],
+  "exclude": [
+    "*/__pycache__/*",
+    "*/.git/*"
+  ]
+}
