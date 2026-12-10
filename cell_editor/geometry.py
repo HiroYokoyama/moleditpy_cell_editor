@@ -28,6 +28,13 @@ def atomic_number(symbol: str) -> int:
         return 0
 
 
+def atomic_symbol(number: int) -> str:
+    try:
+        return str(_PT.GetElementSymbol(int(number)))
+    except Exception:
+        return "X"
+
+
 def is_valid_element(symbol: str) -> bool:
     return atomic_number(symbol) > 0
 

@@ -567,4 +567,85 @@ def test_initialize_registers_menu_action(app):
     cell_editor.initialize(context)
     assert [path for path, _fn in context.menu_actions] == ["3D Edit/Cell Editor..."]
     assert cell_editor.PLUGIN_NAME == "Cell Editor"
-    assert cell_editor.PLUGIN_VERSION == "0.3.2"
+    assert cell_editor.PLUGIN_VERSION == "0.4.0"
+
+
+def test_build_tab_prototype_symmetry_and_undo(app):
+    pytest.importorskip("spglib")
+    context, _mw, _plotter = make_rig(make_water_mol())
+    panel = make_panel(context)
+    try:
+        tab = panel.build_tab
+        assert panel.control_tabs.tabText(1) == "Build"
+        tab.proto_combo.setCurrentText("Rocksalt (NaCl)")
+        tab.element_edits[0].setText("Mg")
+        tab.element_edits[1].setText("O")
+        tab.proto_a.setValue(4.212)
+        before = context.checkpoints
+        tab.build_proto_button.click()
+        assert panel.model.space_group == 225
+        assert sorted(panel.model.elements) == ["Mg", "O"]
+        assert context.current_molecule.GetNumAtoms() == 8
+        assert context.checkpoints == before + 1
+        assert "MgO, Z = 4" in panel.summary_label.text()
+        assert panel.param_inputs["a"].value() == pytest.approx(4.212)
+
+        tab.primitive_button.click()
+        assert len(panel.model) == 2 and panel.model.space_group == 1
+        tab.find_symmetry_button.click()
+        assert panel.model.space_group == 225
+        assert context.current_molecule.GetNumAtoms() == 8
+
+        tab.set_matrix([[2, 0, 0], [0, 1, 0], [0, 0, 1]])
+        tab.apply_matrix_button.click()
+        assert len(panel.model) == 16
+
+        tab.miller[2].setValue(1)
+        tab.slab_layers.setValue(2)
+        tab.slab_vacuum.setValue(10.0)
+        tab.slab_button.click()
+        assert len(panel.model) == 4  # rocksalt (001): one Mg and one O per layer
+        assert panel.model.space_group == 1
+
+        panel.undo()
+        assert len(panel.model) == 16
+    finally:
+        panel.set_active(False)
+        panel.close()
+
+
+def test_build_tab_singular_matrix_is_disabled(app):
+    context, _mw, _plotter = make_rig(make_water_mol())
+    panel = make_panel(context)
+    try:
+        tab = panel.build_tab
+        tab.set_matrix([[1, 0, 0], [1, 0, 0], [0, 0, 1]])
+        assert not tab.apply_matrix_button.isEnabled()
+        assert "Determinant 0" in tab.det_label.text()
+    finally:
+        panel.set_active(False)
+        panel.close()
+
+
+def test_export_and_load_poscar(app, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    context, _mw, _plotter = make_rig(make_water_mol(cell=np.eye(3) * 10.0))
+    panel = make_panel(context)
+    try:
+        target = tmp_path / "water.vasp"
+        monkeypatch.setattr(
+            QFileDialog, "getSaveFileName",
+            staticmethod(lambda *a, **k: (str(target), "VASP POSCAR (*.vasp)")),
+        )
+        panel.export_button.click()
+        text = target.read_text(encoding="utf-8")
+        assert "Direct" in text and "O  H" in text
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (str(target), "")))
+        panel.load_button.click()
+        assert sorted(panel.model.elements) == ["H", "H", "O"]
+        assert panel.model.cell == pytest.approx(np.eye(3) * 10.0)
+        assert panel.model.bonds  # bonds detected on load
+    finally:
+        panel.set_active(False)
+        panel.close()

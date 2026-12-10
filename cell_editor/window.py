@@ -14,6 +14,8 @@ is committed as a single undo entry on release and cancelled with Esc.
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 from PySide6.QtCore import QEvent, QObject, QSignalBlocker, Qt
 from PySide6.QtWidgets import (
@@ -40,7 +42,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import cif_io, elements3d, geometry, host, symmetry
+from . import builder, cif_io, elements3d, geometry, host, symmetry
+from .build_tab import BuildTab
 from .dialogs import DeleteDialog, FitDialog, GroupOperationDialog, GroupPickingDialog
 from .model import DragSession, EditorModel
 from .render import HostScene
@@ -86,7 +89,7 @@ class _PlotterEventFilter(QObject):
 
 
 class CellEditorPanel(QWidget):
-    _EDIT_TAB_INDEX = 1
+    _EDIT_TAB_INDEX = 2
 
     def __init__(self, context=None, parent=None):
         super().__init__(parent)
@@ -143,6 +146,8 @@ class CellEditorPanel(QWidget):
         self.control_tabs = QTabWidget()
         layout.addWidget(self.control_tabs)
         self.main_tab = self._new_tab("Main")
+        self.build_tab = BuildTab(self)
+        self.control_tabs.addTab(self.build_tab, "Build")
         self.edit_tab = self._new_tab("Edit")
         self.group_tab = self._new_tab("Structure Control")
         self.view_tab = self._new_tab("View")
@@ -172,12 +177,19 @@ class CellEditorPanel(QWidget):
         self.new_button = QPushButton("New Empty Structure")
         self.new_button.clicked.connect(self.new_empty_structure)
         lay.addWidget(self.new_button)
-        self.load_button = QPushButton("Load File (.cif)")
+        self.load_button = QPushButton("Load File (CIF, POSCAR, XYZ)")
         self.load_button.clicked.connect(self.load_file)
         lay.addWidget(self.load_button)
         self.save_button = QPushButton("Save as CIF")
         self.save_button.clicked.connect(self.save_cif_file)
         lay.addWidget(self.save_button)
+        self.export_button = QPushButton("Export (POSCAR, QE, XYZ)")
+        self.export_button.setToolTip(
+            "Write the full cell (P 1) as a VASP POSCAR, Quantum ESPRESSO\n"
+            "cards (CELL_PARAMETERS, ATOMIC_SPECIES, ATOMIC_POSITIONS) or extended XYZ."
+        )
+        self.export_button.clicked.connect(self.export_file)
+        lay.addWidget(self.export_button)
         self.apply_host_button = QPushButton("Apply to MoleditPy")
         self.apply_host_button.clicked.connect(self.apply_to_host)
         lay.addWidget(self.apply_host_button)
@@ -710,10 +722,16 @@ class CellEditorPanel(QWidget):
     def _update_summary(self) -> None:
         if self.model is None:
             return
-        full = len(self.model.generated().elements)
-        self.summary_label.setText(
-            f"Asymmetric unit: {len(self.model)} atoms -> full cell: {full} atoms"
-        )
+        frac, elements = self.model.full_cell()
+        full = len(elements)
+        text = f"Asymmetric unit: {len(self.model)} atoms -> full cell: {full} atoms"
+        if full:
+            info = builder.cell_info(self.model.cell, elements)
+            text += (
+                f"\n{info['formula']}, Z = {info['z']}, V = {info['volume']:.3f} Å³, "
+                f"density {info['density']:.3f} g/cm³"
+            )
+        self.summary_label.setText(text)
 
     def _refresh_highlights(self) -> None:
         display = self._current_display
@@ -921,13 +939,23 @@ class CellEditorPanel(QWidget):
     def load_file(self) -> None:
         file_name, _ = QFileDialog.getOpenFileName(
             self, "Open Structure File", "",
-            "Crystallographic Information Files (*.cif);;All Files (*.*)",
+            "Structure files (*.cif *.vasp *.poscar POSCAR* CONTCAR* *.xyz *.extxyz);;"
+            "CIF (*.cif);;VASP POSCAR/CONTCAR (*.vasp *.poscar POSCAR* CONTCAR*);;"
+            "Extended XYZ (*.xyz *.extxyz);;All Files (*.*)",
         )
         if not file_name:
             return
         try:
             with open(file_name, encoding="utf-8", errors="replace") as handle:
-                data = cif_io.read_cif(handle.read())
+                text = handle.read()
+            kind = self._file_kind(file_name, text)
+            if kind != "cif":
+                structure = builder.read_poscar(text) if kind == "poscar" else builder.read_extxyz(text)
+                model = EditorModel(name=os.path.splitext(os.path.basename(file_name))[0])
+                model.replace(structure)
+                self.set_model(model)
+                return
+            data = cif_io.read_cif(text)
             cell = geometry.cellpar_to_cell(data["lengths"], data["angles"])
             positions = geometry.fractional_to_cartesian(data["frac"], cell)
             model = EditorModel(
@@ -940,6 +968,81 @@ class CellEditorPanel(QWidget):
             self.set_model(model)
         except Exception as exc:
             QMessageBox.critical(self, "Error", f"Failed to load file:\n{exc}")
+
+    @staticmethod
+    def _file_kind(file_name: str, text: str) -> str:
+        name = os.path.basename(file_name).lower()
+        ext = os.path.splitext(name)[1]
+        if ext == ".cif":
+            return "cif"
+        if ext in (".xyz", ".extxyz"):
+            return "xyz"
+        if ext in (".vasp", ".poscar") or name.startswith(("poscar", "contcar")):
+            return "poscar"
+        head = text.lstrip()[:2000]
+        if "_cell_length_a" in head or head.startswith("data_"):
+            return "cif"
+        if 'Lattice="' in head:
+            return "xyz"
+        return "poscar"
+
+    _EXPORT_FORMATS = (
+        ("VASP POSCAR (*.vasp)", ".vasp"),
+        ("Quantum ESPRESSO cards (*.in)", ".in"),
+        ("Extended XYZ (*.xyz)", ".xyz"),
+    )
+
+    def export_file(self) -> None:
+        if self.model is None or len(self.model) == 0:
+            QMessageBox.warning(self, "Cell Editor", "No atoms to export.")
+            return
+        filters = ";;".join(label for label, _ext in self._EXPORT_FORMATS)
+        file_name, chosen = QFileDialog.getSaveFileName(self, "Export Full Cell", self.model.name, filters)
+        if not file_name:
+            return
+        ext = dict(self._EXPORT_FORMATS).get(chosen, os.path.splitext(file_name)[1].lower())
+        if not os.path.splitext(file_name)[1]:
+            file_name += ext
+        frac, elements = self.model.full_cell()
+        try:
+            text = self.export_text(ext, frac, elements)
+            with open(file_name, "w", encoding="utf-8") as handle:
+                handle.write(text)
+        except Exception as exc:
+            QMessageBox.critical(self, "Error", f"Failed to export:\n{exc}")
+            return
+        self.info_label.setText(f"Exported {len(elements)} atoms to {os.path.basename(file_name)}.")
+
+    def export_text(self, ext: str, frac, elements) -> str:
+        cell = self.model.cell
+        if ext == ".xyz":
+            return builder.write_extxyz(cell, frac, elements, self.model.name)
+        if ext == ".in":
+            return builder.write_qe(cell, frac, elements)
+        return builder.write_poscar(cell, frac, elements, self.model.name)
+
+    def apply_structure_builder(self, make, verb: str = "Built") -> bool:
+        """Run a builder and load its structure as one undoable step."""
+        if self.model is None:
+            self.set_model(EditorModel(name="structure"))
+        try:
+            structure = make()
+        except Exception as exc:
+            QMessageBox.warning(self, "Cell Editor", str(exc))
+            return False
+        self.model.push_undo()
+        self.model.replace(structure)
+        self._source_mol = None
+        self._after_restore()
+        self._notify_host_changed()
+        full = len(self.model.full_cell()[1])
+        info = symmetry.info_for(self.model.space_group) if self.model.space_group != 1 else None
+        group = f"{info.symbol} (No. {info.number})" if info else "P 1"
+        self.info_label.setText(
+            f"{verb} {structure.note}: {len(self.model)} atoms in the asymmetric unit, "
+            f"{full} in the cell, {group}."
+        )
+        return True
 
     def save_cif_file(self) -> None:
         if self.model is None:
@@ -1382,7 +1485,7 @@ class CellEditorPanel(QWidget):
                 self._atom_table.setItem(row, 0, index_item)
                 self._atom_table.setItem(row, 1, QTableWidgetItem(element))
                 for col, value in enumerate(pos):
-                    self._atom_table.setItem(row, col + 2, QTableWidgetItem(f"{value:.6f}"))
+                    self._atom_table.setItem(row, col + 2, QTableWidgetItem(f"{0.0 if abs(value) < 5e-7 else value:.6f}"))
         self._bond_idx1.setMaximum(max(0, len(self.model) - 1))
         self._bond_idx2.setMaximum(max(0, len(self.model) - 1))
 

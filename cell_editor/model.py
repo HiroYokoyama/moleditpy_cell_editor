@@ -177,6 +177,28 @@ class EditorModel:
         self.cell = lattice
         self.space_group = 1
 
+    def full_cell(self) -> tuple[np.ndarray, list]:
+        """(fractional positions, elements) of the generated full cell."""
+        display = self.generated()
+        return display.frac, list(display.elements)
+
+    def replace(self, structure) -> None:
+        """Load a :class:`cell_editor.builder.Structure` (asymmetric unit) in place.
+
+        Bonds are detected by distance; callers snapshot first for undo.
+        """
+        cell = np.asarray(structure.cell, dtype=float).reshape(3, 3)
+        frac = np.asarray(structure.frac, dtype=float).reshape(-1, 3)
+        self.elements = [geometry.normalize_symbol(e) for e in structure.elements]
+        self.positions = (
+            geometry.fractional_to_cartesian(frac, cell) if len(frac) else np.zeros((0, 3))
+        )
+        self.cell = cell
+        self.space_group = int(structure.space_group)
+        self.bonds = []
+        if len(self.elements):
+            self.detect_bonds()
+
     # -- cell and group -------------------------------------------------------
 
     def set_cell_parameters(self, lengths, angles) -> None:

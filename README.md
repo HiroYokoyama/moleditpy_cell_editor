@@ -1,8 +1,13 @@
 # Cell Editor
 
 A MoleditPy plugin for editing the current molecule as a crystal: unit-cell
-parameters, space-group symmetry, and direct manipulation of atoms.
-Version 0.3.0.
+parameters, space-group symmetry, and direct manipulation of atoms, plus
+the builders a calculation needs: crystal prototypes, symmetry finding,
+primitive and Niggli cells, supercell matrices, surface slabs and vacuum, and
+export to VASP, Quantum ESPRESSO and extended XYZ.
+Version 0.4.0.
+
+![Rutile TiO2 in the Cell Editor: cell parameters, space group P42/mnm, formula, Z and density](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_cell_editor/main/img/main.png)
 
 A MoleditPy plugin port of CelleditPy, Hiro Yokoyama's crystal cell editor.
 
@@ -20,6 +25,52 @@ overlay actors on the host plotter — the cell box with a/b/c labels,
 symmetry elements, atom-index labels and selection highlights — and removes
 them again when the panel is hidden. While the panel is hidden, the host
 behaves exactly as before.
+
+## Building a cell
+
+The **Build** tab turns a prototype or the current structure into a new cell.
+Every step is one undoable change, and the result goes to MoleditPy at once.
+
+![A Pt(111) slab, 4 layers with 12 A of vacuum, enlarged 3 x 3 with the supercell matrix](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_cell_editor/main/img/build.png)
+
+- **Crystal prototypes**: simple cubic, fcc, bcc, hcp, diamond, rocksalt,
+  zincblende, CsCl, fluorite, wurtzite, perovskite, rutile, graphene and
+  h-BN. Choose the elements, a, c and the free coordinate u; the defaults are
+  experimental lattice constants. Each prototype is built as its asymmetric
+  unit in its space group, so it can be edited with the symmetry on.
+- **Find Symmetry**: finds the space group of the full cell with spglib (a
+  tolerance in A), and keeps only the asymmetric unit in the standard
+  conventional cell. This works for a P 1 cell from a file or one you edited.
+- **Primitive Cell** and **Niggli Reduce**: the smallest cell, or the same
+  cell with the shortest, most nearly orthogonal vectors. Both are in P 1.
+- **Supercell matrix**: any integer 3 x 3 transformation of the cell vectors,
+  with the determinant shown, and presets for sqrt2 x sqrt2 and sqrt3 x sqrt3.
+  This covers non-diagonal supercells, which the na x nb x nc supercell
+  cannot.
+- **Surface slab**: (hkl) indices of the current cell, a number of layers and
+  a vacuum gap. c is made normal to the surface and the slab is centred. The
+  slab is cut from the primitive cell, so its surface cell is the smallest one
+  (the construction of Sun and Ceder, Surf. Sci. 617, 53 (2013)). Enlarge the
+  surface with the supercell matrix.
+- **Vacuum**: set the gap between the atoms and their images along a, b or c,
+  measured normal to the other two vectors, for slabs, 2D layers and isolated
+  molecules.
+- **Cell information**: the Main tab shows the formula, Z, the volume and the
+  density next to the atom counts.
+- **File formats**: load CIF, VASP POSCAR/CONTCAR (direct or Cartesian
+  coordinates, selective dynamics, negative scale as volume) and extended
+  XYZ. Export the full cell as POSCAR, as Quantum ESPRESSO cards
+  (`CELL_PARAMETERS`, `ATOMIC_SPECIES` with placeholder pseudopotential names,
+  `ATOMIC_POSITIONS crystal`) or as extended XYZ for ASE and OVITO.
+
+## Editing atoms
+
+![The atom table in fractional coordinates](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_cell_editor/main/img/edit.png)
+
+The **Edit** tab lists the asymmetric unit in a table. Switch between
+fractional (a, b, c) and Cartesian (A) coordinates, edit the element or any
+coordinate, and apply one row or all rows. You can also add and remove atoms
+and set or detect bonds.
 
 ## Features
 
