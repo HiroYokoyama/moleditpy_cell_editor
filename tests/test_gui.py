@@ -569,7 +569,7 @@ def test_initialize_registers_menu_action(app):
     cell_editor.initialize(context)
     assert [path for path, _fn in context.menu_actions] == ["3D Edit/Cell Editor..."]
     assert cell_editor.PLUGIN_NAME == "Cell Editor"
-    assert cell_editor.PLUGIN_VERSION == "0.5.0"
+    assert cell_editor.PLUGIN_VERSION == "0.5.1"
 
 
 def test_build_tab_prototype_symmetry_and_undo(app):
@@ -755,3 +755,110 @@ def test_replace_element_rejects_unknown_symbols(app, monkeypatch):
     finally:
         panel.set_active(False)
         panel.close()
+
+
+class SavingContext(FakeContext):
+    """FakeContext with the project hooks MoleditPy offers."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.save_handler = self.load_handler = self.reset_handler = None
+
+    def register_save_handler(self, fn):
+        self.save_handler = fn
+
+    def register_load_handler(self, fn):
+        self.load_handler = fn
+
+    def register_document_reset_handler(self, fn):
+        self.reset_handler = fn
+
+
+def _project_rig():
+    import cell_editor
+
+    plotter = FakePlotter()
+    main_window = FakeMainWindow(plotter)
+    context = SavingContext(make_water_mol(cell=np.eye(3) * 10.0), main_window=main_window, plotter=plotter)
+    cell_editor._pending_state = None
+    cell_editor.initialize(context)
+    return cell_editor, context, main_window
+
+
+def _strip(mol):
+    """The molecule as a project reload gives it back: no RDKit properties."""
+    from rdkit import Chem
+
+    return Chem.MolFromMolBlock(Chem.MolToMolBlock(mol), removeHs=False, sanitize=False)
+
+
+def test_project_save_and_reload_restores_space_group(app):
+    pytest.importorskip("spglib")
+    import json as _json
+
+    cell_editor, context, main_window = _project_rig()
+    try:
+        assert context.save_handler() == {}  # nothing opened yet
+        dock = context.menu_actions[0][1]()
+        panel = dock.widget()
+        panel.set_active(True)  # the dock is not on screen in this rig
+        panel.build_tab.proto_combo.setCurrentText("Rutile (TiO2)")
+        panel.build_tab.build_proto_button.click()
+        saved = _json.loads(_json.dumps(context.save_handler()))
+        assert saved["space_group"] == 136
+
+        # File > New, then the project is opened again.
+        context.reset_handler()
+        assert panel.model is None
+        reloaded = _strip(context.current_molecule)
+        assert not reloaded.HasProp(host.CELL_PROPERTY)
+        context.load_handler(saved)
+        context.current_molecule = reloaded  # MoleditPy restores the molecule after the hooks
+        app.processEvents()
+        assert context.current_molecule.HasProp(host.CELL_PROPERTY)
+        assert panel.model.space_group == 136 and len(panel.model) == 2
+    finally:
+        main_window.close()
+        cell_editor._pending_state = None
+
+
+def test_reload_before_opening_the_panel(app):
+    pytest.importorskip("spglib")
+    from cell_editor import project_state
+
+    cell_editor, context, main_window = _project_rig()
+    try:
+        model = EditorModel()
+        from cell_editor import builder
+
+        model.replace(builder.build_prototype("Diamond (Si)", [], 5.431))
+        saved = project_state.state_from_model(model)
+        context.load_handler(saved)
+        context.current_molecule = _strip(host.mol_from_model(model))
+        app.processEvents()
+        assert context.current_molecule.HasProp(host.CELL_PROPERTY)  # other cell tools see it at once
+        assert context.save_handler() == saved  # kept for the next save
+        panel = context.menu_actions[0][1]().widget()
+        assert panel.model.space_group == 227 and len(panel.model) == 1
+        assert cell_editor._pending_state is None
+    finally:
+        main_window.close()
+        cell_editor._pending_state = None
+
+
+def test_reload_of_another_molecule_is_ignored(app):
+    cell_editor, context, main_window = _project_rig()
+    try:
+        context.load_handler({"format": 1, "cell": np.eye(3).tolist(), "elements": ["Si"], "frac": [[0, 0, 0]],
+                              "space_group": 227, "bonds": [], "name": "x"})
+        app.processEvents()
+        assert cell_editor._pending_state is None
+        mol = context.current_molecule
+        assert _json_cell(mol) == pytest.approx(np.eye(3) * 10.0)  # untouched
+    finally:
+        main_window.close()
+        cell_editor._pending_state = None
+
+
+def _json_cell(mol):
+    return np.array(json.loads(mol.GetProp(host.CELL_PROPERTY))["lattice"])

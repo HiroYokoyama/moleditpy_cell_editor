@@ -5,7 +5,7 @@ parameters, space-group symmetry, and direct manipulation of atoms, plus
 the builders a calculation needs: crystal prototypes, symmetry finding,
 primitive and Niggli cells, supercell matrices, surface slabs and vacuum, and
 export to VASP, Quantum ESPRESSO and extended XYZ.
-Version 0.5.0.
+Version 0.5.1.
 
 ![SrTiO3 perovskite shown as a 2 x 2 x 2 supercell: cell parameters, space group Pm-3m, formula, Z and density](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_cell_editor/main/img/main.png)
 
@@ -199,8 +199,20 @@ the project modified, like an explicit commit of the current state.
   positions. Bonds crossing the cell boundary are not drawn.
 - Displayed atom positions are not wrapped into the cell (the Wrap button
   does that explicitly), so what you see is where atoms actually are.
-- The `moleditpy_cell` property, like the rest of the molecule, does not
-  survive the host's undo/redo or a project reload.
+- **Project files.** MoleditPy saves the molecule without its RDKit
+  properties, so the Cell Editor stores its own state in the project
+  (`.pmeprj`): the asymmetric unit, the space group, the cell and the bonds.
+  When the project is opened again, the state is matched against the restored
+  molecule:
+  - same atoms at the same positions: the `moleditpy_cell` record is put back
+    at once, for every cell-aware tool, and the editor reopens with its space
+    group;
+  - same elements, but atoms moved in MoleditPy after the editor was closed:
+    only the cell comes back, in P 1;
+  - a different molecule: the state is dropped.
+
+  File > New forgets the state. The host's own undo/redo still does not keep
+  the `moleditpy_cell` property.
 
 ## License
 

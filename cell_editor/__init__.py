@@ -12,7 +12,7 @@ the layout as it is.  The menu action toggles the panel.
 """
 
 PLUGIN_NAME = "Cell Editor"
-PLUGIN_VERSION = "0.5.0"
+PLUGIN_VERSION = "0.5.1"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Edit the current molecule as a crystal: cell parameters, space-group "
@@ -26,6 +26,9 @@ PLUGIN_SUPPORTED_MOLEDITPY_VERSION = ">=5.0.0, <6.0.0"
 _WINDOW_ID = "cell_editor"
 _DOCK_OBJECT_NAME = "CellEditorDock"
 _PANEL_WIDTH = 380
+
+#: A project's saved editor state waiting for the panel (see project_state).
+_pending_state = None
 
 
 def _launch(context):
@@ -51,6 +54,7 @@ def _launch(context):
             existing = None
 
     panel = CellEditorPanel(context=context)
+    _adopt_pending(context, panel)
     main_window = None
     try:
         main_window = context.get_main_window()
@@ -86,6 +90,102 @@ def _launch(context):
     return dock
 
 
+def _panel_of(context):
+    """The open CellEditorPanel, if any (the registered window may be its dock)."""
+    try:
+        window = context.get_window(_WINDOW_ID)
+    except Exception:
+        return None
+    if window is None:
+        return None
+    inner = getattr(window, "widget", None)
+    panel = inner() if callable(inner) else window
+    return panel if hasattr(panel, "set_model") else None
+
+
+def _adopt_pending(context, panel) -> None:
+    """Give a new panel the saved model (space group included) when it still fits."""
+    global _pending_state
+    if _pending_state is None:
+        return
+    from . import project_state
+
+    try:
+        mol = context.current_molecule
+    except Exception:
+        mol = None
+    kind, model = project_state.match(_pending_state, mol)
+    _pending_state = None
+    if kind == "full":
+        panel.set_model(model, source_mol=mol)
+
+
+def _save_state(context):
+    from . import project_state
+
+    panel = _panel_of(context)
+    model = getattr(panel, "model", None) if panel is not None else None
+    if model is not None and len(model):
+        return project_state.state_from_model(model)
+    return _pending_state or {}
+
+
+def _load_state(context, data) -> None:
+    """Keep the record; match it once MoleditPy has restored the molecule.
+
+    Load handlers run before the project's molecule is rebuilt, so the match
+    waits for the event loop to finish the load.
+    """
+    global _pending_state
+    _pending_state = data if isinstance(data, dict) and data else None
+    if _pending_state is None:
+        return
+    try:
+        from PySide6.QtCore import QTimer
+
+        QTimer.singleShot(0, lambda: _apply_loaded_state(context))
+    except Exception:
+        _apply_loaded_state(context)
+
+
+def _apply_loaded_state(context) -> None:
+    global _pending_state
+    if _pending_state is None:
+        return
+    from . import host, project_state
+
+    try:
+        mol = context.current_molecule
+    except Exception:
+        mol = None
+    kind, model = project_state.match(_pending_state, mol)
+    if kind is None:
+        _pending_state = None
+        return
+    try:
+        mol.SetProp(host.CELL_PROPERTY, host.cell_property_value(model.cell))
+    except Exception:
+        pass
+    panel = _panel_of(context)
+    if kind == "full" and panel is None:
+        return  # the panel takes the model, space group included, when opened
+    _pending_state = None
+    if panel is not None:
+        if kind == "full":
+            panel.set_model(model, source_mol=mol)
+        else:
+            panel.set_model(host.model_from_mol(mol), source_mol=mol)
+
+
+def _reset_state(context) -> None:
+    """File > New: forget the saved state and the panel's structure."""
+    global _pending_state
+    _pending_state = None
+    panel = _panel_of(context)
+    if panel is not None:
+        panel.forget_structure()
+
+
 def run_plugin(context):
     return _launch(context)
 
@@ -96,3 +196,14 @@ def initialize(context):
         context.add_menu_action("3D Edit/Cell Editor...", launch)
     except Exception:
         pass
+    for register, handler in (
+        ("register_save_handler", lambda: _save_state(context)),
+        ("register_load_handler", lambda data: _load_state(context, data)),
+        ("register_document_reset_handler", lambda: _reset_state(context)),
+    ):
+        hook = getattr(context, register, None)
+        if callable(hook):
+            try:
+                hook(handler)
+            except Exception:
+                pass

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.1 — 2026-12-11
+
+- **The cell survives saving and reopening a project.** MoleditPy saves the
+  molecule without its RDKit properties, so a reopened project lost the
+  `moleditpy_cell` record and the space group. The editor now stores its
+  state (asymmetric unit, space group, cell and bonds) in the project file
+  through the plugin save hook. On load, the state is matched against the
+  restored molecule:
+  - With the same atoms at the same positions, the cell record is restored at
+    once and the editor reopens with its space group.
+  - If the atoms were moved in MoleditPy, only the cell comes back, in P 1.
+  - For a different molecule, the state is dropped.
+- File > New clears the editor's structure and the saved state.
+
 ## 0.5.0 — 2026-12-11
 
 A cleaner panel, and element replacement.

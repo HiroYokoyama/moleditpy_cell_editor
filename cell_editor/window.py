@@ -683,6 +683,18 @@ class CellEditorPanel(QWidget):
         except Exception:
             pass
 
+    def forget_structure(self) -> None:
+        """Drop the structure (MoleditPy started a new document)."""
+        self.model = None
+        self._source_mol = None
+        self._current_display = None
+        self._selection_au = []
+        self._edit_selected_idx = None
+        self.scene.clear_overlays()
+        if self._active:
+            self.scene.set_enabled(True)
+        self.info_label.setText("")
+
     def load_from_host(self) -> None:
         if self.context is None:
             return
