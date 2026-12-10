@@ -23,8 +23,10 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -34,6 +36,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -149,12 +152,14 @@ class CellEditorPanel(QWidget):
         self.build_tab = BuildTab(self)
         self.control_tabs.addTab(self.build_tab, "Build")
         self.edit_tab = self._new_tab("Edit")
-        self.group_tab = self._new_tab("Structure Control")
+        self.group_tab = self._new_tab("Structure")
         self.view_tab = self._new_tab("View")
         self._build_main_tab()
         self._build_edit_tab()
         self._build_structure_tab()
         self._build_view_tab()
+        for tab in (self.main_tab, self.edit_tab, self.group_tab, self.view_tab):
+            tab.layout_.addStretch(1)
         self.control_tabs.currentChanged.connect(self._on_tab_changed)
 
         self.info_label = QLabel("")
@@ -162,155 +167,164 @@ class CellEditorPanel(QWidget):
         layout.addWidget(self.info_label)
 
     def _new_tab(self, title: str) -> QWidget:
+        """A scrollable tab; widgets go into ``tab.layout_``."""
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-        layout.setSpacing(6)
+        layout.setSpacing(8)
         tab.layout_ = layout
-        self.control_tabs.addTab(tab, title)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setWidget(tab)
+        self.control_tabs.addTab(scroll, title)
         return tab
+
+    @staticmethod
+    def _section(lay, title: str) -> QVBoxLayout:
+        """A titled box added to *lay*; returns its layout."""
+        box = QGroupBox(title)
+        inner = QVBoxLayout(box)
+        inner.setSpacing(6)
+        lay.addWidget(box)
+        return inner
+
+    @staticmethod
+    def _button_grid(lay, buttons, columns: int = 2) -> None:
+        grid = QGridLayout()
+        grid.setSpacing(4)
+        for index, button in enumerate(buttons):
+            grid.addWidget(button, index // columns, index % columns)
+        lay.addLayout(grid)
+
+    @staticmethod
+    def _button(text: str, slot, tip: str = "") -> QPushButton:
+        button = QPushButton(text)
+        button.clicked.connect(slot)
+        if tip:
+            button.setToolTip(tip)
+        return button
 
     def _build_main_tab(self) -> None:
         lay = self.main_tab.layout_
 
-        lay.addWidget(QLabel("=== File Operations ==="))
-        self.new_button = QPushButton("New Empty Structure")
-        self.new_button.clicked.connect(self.new_empty_structure)
-        lay.addWidget(self.new_button)
-        self.load_button = QPushButton("Load File (CIF, POSCAR, XYZ)")
-        self.load_button.clicked.connect(self.load_file)
-        lay.addWidget(self.load_button)
-        self.save_button = QPushButton("Save as CIF")
-        self.save_button.clicked.connect(self.save_cif_file)
-        lay.addWidget(self.save_button)
-        self.export_button = QPushButton("Export (POSCAR, QE, XYZ)")
-        self.export_button.setToolTip(
+        files = self._section(lay, "File")
+        self.new_button = self._button("New", self.new_empty_structure, "Start an empty cell with the parameters below.")
+        self.load_button = self._button("Load...", self.load_file, "Open a CIF, VASP POSCAR/CONTCAR or extended XYZ file.")
+        self.save_button = self._button("Save CIF...", self.save_cif_file, "Save the cell with its space group and asymmetric unit.")
+        self.export_button = self._button(
+            "Export...",
+            self.export_file,
             "Write the full cell (P 1) as a VASP POSCAR, Quantum ESPRESSO\n"
-            "cards (CELL_PARAMETERS, ATOMIC_SPECIES, ATOMIC_POSITIONS) or extended XYZ."
+            "cards (CELL_PARAMETERS, ATOMIC_SPECIES, ATOMIC_POSITIONS) or extended XYZ.",
         )
-        self.export_button.clicked.connect(self.export_file)
-        lay.addWidget(self.export_button)
-        self.apply_host_button = QPushButton("Apply to MoleditPy")
-        self.apply_host_button.clicked.connect(self.apply_to_host)
-        lay.addWidget(self.apply_host_button)
+        self.undo_button = self._button("Undo", self.undo)
+        self.redo_button = self._button("Redo", self.redo)
+        self._button_grid(
+            files,
+            [self.new_button, self.load_button, self.save_button, self.export_button, self.undo_button, self.redo_button],
+        )
+        self.apply_host_button = self._button(
+            "Apply to MoleditPy",
+            self.apply_to_host,
+            "Commit the current cell to MoleditPy as an undo step.",
+        )
+        files.addWidget(self.apply_host_button)
 
-        undo_row = QHBoxLayout()
-        self.undo_button = QPushButton("Undo")
-        self.undo_button.clicked.connect(self.undo)
-        self.redo_button = QPushButton("Redo")
-        self.redo_button.clicked.connect(self.redo)
-        undo_row.addWidget(self.undo_button)
-        undo_row.addWidget(self.redo_button)
-        lay.addLayout(undo_row)
-
-        lay.addSpacing(12)
-        lay.addWidget(QLabel("=== Cell Parameters ==="))
-        cell_group = QWidget()
-        grid = QGridLayout(cell_group)
+        cell = self._section(lay, "Cell")
+        grid = QGridLayout()
         self.param_inputs = {}
         params_info = {
-            "a": (10.0, 0.1, 1000.0, 0.1),
-            "alpha": (90.0, 1.0, 179.0, 1.0),
-            "b": (10.0, 0.1, 1000.0, 0.1),
-            "beta": (90.0, 1.0, 179.0, 1.0),
-            "c": (10.0, 0.1, 1000.0, 0.1),
-            "gamma": (90.0, 1.0, 179.0, 1.0),
+            "a": (10.0, 0.1, 1000.0, 0.1, " Å"),
+            "alpha": (90.0, 1.0, 179.0, 1.0, "°"),
+            "b": (10.0, 0.1, 1000.0, 0.1, " Å"),
+            "beta": (90.0, 1.0, 179.0, 1.0, "°"),
+            "c": (10.0, 0.1, 1000.0, 0.1, " Å"),
+            "gamma": (90.0, 1.0, 179.0, 1.0, "°"),
         }
-        row = col = 0
-        for name, (default, lo, hi, step) in params_info.items():
-            from PySide6.QtWidgets import QDoubleSpinBox
-
+        greek = {"alpha": "α", "beta": "β", "gamma": "γ"}
+        for index, (name, (default, lo, hi, step, suffix)) in enumerate(params_info.items()):
             sb = QDoubleSpinBox()
-            sb.setValue(default)
-            sb.setMinimum(lo)
-            sb.setMaximum(hi)
+            sb.setRange(lo, hi)
             sb.setSingleStep(step)
-            sb.setDecimals(3)
-            grid.addWidget(QLabel(f"{name}:"), row, col * 2)
+            sb.setDecimals(4 if suffix == " Å" else 3)
+            sb.setSuffix(suffix)
+            sb.setValue(default)
+            row, col = divmod(index, 2)
+            grid.addWidget(QLabel(f"{greek.get(name, name)}:"), row, col * 2)
             grid.addWidget(sb, row, col * 2 + 1)
             self.param_inputs[name] = sb
-            col += 1
-            if col > 1:
-                col = 0
-                row += 1
-        lay.addWidget(cell_group)
+        cell.addLayout(grid)
         for name in ("a", "b", "c"):
             self.param_inputs[name].valueChanged.connect(lambda _v, n=name: self._on_length_changed(n))
         for name in ("alpha", "beta", "gamma"):
             self.param_inputs[name].valueChanged.connect(lambda _v, n=name: self._on_angle_changed(n))
+        self.apply_cell_button = self._button(
+            "Apply", self.apply_cell_parameters, "Set the cell; atoms keep their Cartesian positions."
+        )
+        self.optimize_button = self._button(
+            "Auto-fit", self.optimize_cell_size, "Shrink or grow the cell to the smallest size containing the atoms."
+        )
+        self._button_grid(cell, [self.apply_cell_button, self.optimize_button])
+        self.summary_label = QLabel("")
+        self.summary_label.setWordWrap(True)
+        self.summary_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        cell.addWidget(self.summary_label)
 
-        self.apply_cell_button = QPushButton("Apply Cell Parameters")
-        self.apply_cell_button.clicked.connect(self.apply_cell_parameters)
-        lay.addWidget(self.apply_cell_button)
-        self.optimize_button = QPushButton("Auto-fit Cell Size")
-        self.optimize_button.clicked.connect(self.optimize_cell_size)
-        lay.addWidget(self.optimize_button)
-
-        lay.addSpacing(12)
-        lay.addWidget(QLabel("=== Space Group ==="))
+        group = self._section(lay, "Space Group")
         self.group_combo = QComboBox()
         self.group_combo.setEditable(True)
         for info in symmetry.space_groups():
             self.group_combo.addItem(f"{info.number}: {info.symbol}", info.number)
         self.group_combo.setCurrentIndex(0)
         self.group_combo.activated.connect(self._on_group_activated)
-        lay.addWidget(self.group_combo)
-        self.summary_label = QLabel("")
-        self.summary_label.setWordWrap(True)
-        lay.addWidget(self.summary_label)
+        group.addWidget(self.group_combo)
         self.ops_header = QLabel("Symmetry operations: 1")
-        lay.addWidget(self.ops_header)
+        group.addWidget(self.ops_header)
         self.ops_list = QListWidget()
-        self.ops_list.setMaximumHeight(110)
+        self.ops_list.setMaximumHeight(130)
         self.ops_list.currentRowChanged.connect(self._on_op_selected)
-        lay.addWidget(self.ops_list)
+        group.addWidget(self.ops_list)
 
-        lay.addSpacing(12)
-        lay.addWidget(QLabel("=== Structure Operations ==="))
-        self.shift_button = QPushButton("Shift into Cell")
-        self.shift_button.clicked.connect(self.shift_into_cell)
-        lay.addWidget(self.shift_button)
-        self.rotate_into_button = QPushButton("Rotate into Cell")
-        self.rotate_into_button.clicked.connect(self.rotate_into_cell)
-        lay.addWidget(self.rotate_into_button)
-        self.fit_button = QPushButton("Fit Molecule to Axis")
-        self.fit_button.clicked.connect(self.open_fit_dialog)
-        lay.addWidget(self.fit_button)
-        self.delete_button = QPushButton("Delete Atom(s)")
-        self.delete_button.clicked.connect(self.open_delete_dialog)
-        lay.addWidget(self.delete_button)
-        self.wrap_button = QPushButton("Wrap Atoms into Cell")
-        self.wrap_button.clicked.connect(self.wrap_atoms)
-        lay.addWidget(self.wrap_button)
-        self.complete_button = QPushButton("Complete Molecule")
-        self.complete_button.setToolTip(
+    def _build_structure_operations(self, lay) -> None:
+        ops = self._section(lay, "Structure Operations")
+        self.shift_button = self._button("Shift into Cell", self.shift_into_cell, "Move the centre of mass to the cell centre.")
+        self.rotate_into_button = self._button("Rotate into Cell", self.rotate_into_cell, "Search rotations that minimise overflow.")
+        self.fit_button = self._button("Fit to Axis...", self.open_fit_dialog)
+        self.wrap_button = self._button("Wrap into Cell", self.wrap_atoms)
+        self.complete_button = self._button(
+            "Complete Molecule",
+            self.complete_molecule,
             "Reassemble molecules split by the cell boundary\n"
-            "by unwrapping bonded atoms across periodic images."
+            "by unwrapping bonded atoms across periodic images.",
         )
-        self.complete_button.clicked.connect(self.complete_molecule)
-        lay.addWidget(self.complete_button)
+        self.delete_button = self._button("Delete Atoms...", self.open_delete_dialog)
+        self._button_grid(
+            ops,
+            [self.shift_button, self.rotate_into_button, self.fit_button, self.wrap_button, self.complete_button, self.delete_button],
+        )
 
-        lay.addSpacing(12)
-        lay.addWidget(QLabel("=== Supercell ==="))
-        sc_group = QWidget()
-        sc_grid = QGridLayout(sc_group)
+        sc = self._section(lay, "Supercell (display)")
+        sc_grid = QGridLayout()
         self.supercell_spinboxes = {}
         for i, axis in enumerate(("a", "b", "c")):
             sb = QSpinBox()
-            sb.setMinimum(1)
-            sb.setMaximum(10)
+            sb.setRange(1, 10)
             sb.setValue(1)
-            sc_grid.addWidget(QLabel(f"n_{axis}:"), 0, i * 2)
+            sc_grid.addWidget(QLabel(f"n{axis}:"), 0, i * 2)
             sc_grid.addWidget(sb, 0, i * 2 + 1)
             self.supercell_spinboxes[axis] = sb
-        self.supercell_checkbox = QCheckBox("Show Supercell")
+        sc.addLayout(sc_grid)
+        self.supercell_checkbox = QCheckBox("Show supercell")
         self.supercell_checkbox.setChecked(False)
-        sc_grid.addWidget(self.supercell_checkbox, 1, 0, 1, 6)
-        self.apply_supercell_button = QPushButton("Apply Supercell as New Cell")
+        sc.addWidget(self.supercell_checkbox)
+        self.apply_supercell_button = self._button(
+            "Apply as New Cell",
+            self.apply_supercell_as_cell,
+            "Make the tiled structure the new working cell (P 1).",
+        )
         self.apply_supercell_button.setEnabled(False)
-        self.apply_supercell_button.clicked.connect(self.apply_supercell_as_cell)
-        sc_grid.addWidget(self.apply_supercell_button, 2, 0, 1, 6)
-        lay.addWidget(sc_group)
+        sc.addWidget(self.apply_supercell_button)
         self.supercell_checkbox.stateChanged.connect(self._on_supercell_changed)
         for sb in self.supercell_spinboxes.values():
             sb.valueChanged.connect(self._on_supercell_changed)
@@ -319,8 +333,8 @@ class CellEditorPanel(QWidget):
         lay = self.edit_tab.layout_
         mode_row = QHBoxLayout()
         self._coord_mode = QButtonGroup()
-        self._coord_xyz_radio = QRadioButton("XYZ (A)")
-        self._coord_abc_radio = QRadioButton("abc (frac)")
+        self._coord_xyz_radio = QRadioButton("Cartesian (Å)")
+        self._coord_abc_radio = QRadioButton("Fractional (a, b, c)")
         self._coord_abc_radio.setChecked(True)
         self._coord_mode.addButton(self._coord_xyz_radio)
         self._coord_mode.addButton(self._coord_abc_radio)
@@ -344,7 +358,7 @@ class CellEditorPanel(QWidget):
         self._atom_table.itemSelectionChanged.connect(self._on_table_row_selected)
         lay.addWidget(self._atom_table)
 
-        atom_btn_row = QHBoxLayout()
+        atom_btn_row = QGridLayout()
         self._apply_atom_btn = QPushButton("Apply Row")
         self._apply_atom_btn.clicked.connect(self._apply_selected_row)
         self._apply_all_btn = QPushButton("Apply All")
@@ -353,12 +367,11 @@ class CellEditorPanel(QWidget):
         self._add_atom_btn.clicked.connect(self._add_atom_row)
         self._remove_atom_btn = QPushButton("Remove Row")
         self._remove_atom_btn.clicked.connect(self._remove_selected_atom)
-        for btn in (self._apply_atom_btn, self._apply_all_btn, self._add_atom_btn, self._remove_atom_btn):
-            atom_btn_row.addWidget(btn)
+        for index, btn in enumerate((self._apply_atom_btn, self._apply_all_btn, self._add_atom_btn, self._remove_atom_btn)):
+            atom_btn_row.addWidget(btn, index // 2, index % 2)
         lay.addLayout(atom_btn_row)
 
-        lay.addSpacing(10)
-        lay.addWidget(QLabel("=== Bond Editor ==="))
+        lay = self._section(lay, "Bonds")
         self._detect_bond_btn = QPushButton("Detect Bonds (auto)")
         self._detect_bond_btn.setToolTip(
             "Auto-detect bonds using distance cutoffs (mult=1.15).\n"
@@ -392,11 +405,12 @@ class CellEditorPanel(QWidget):
 
     def _build_structure_tab(self) -> None:
         lay = self.group_tab.layout_
-        self.group_control_btn = QPushButton("Open Group Control")
+        self._build_structure_operations(lay)
+        lay = self._section(lay, "Move Atoms or a Molecule")
+        self.group_control_btn = QPushButton("Pick a Molecule...")
+        self.group_control_btn.setToolTip("Click an atom to select its whole molecule, then translate or rotate it.")
         self.group_control_btn.clicked.connect(self.open_group_control)
         lay.addWidget(self.group_control_btn)
-        lay.addSpacing(12)
-        lay.addWidget(QLabel("=== Transform Controls ==="))
 
         t_group = QWidget()
         t_layout = QGridLayout(t_group)
@@ -475,10 +489,21 @@ class CellEditorPanel(QWidget):
 
     def _build_view_tab(self) -> None:
         lay = self.view_tab.layout_
-        lay.addWidget(QLabel("=== View Controls ==="))
-        self.toggle_indices_button = QPushButton("Toggle Atom Indices")
-        self.toggle_indices_button.clicked.connect(self.toggle_atom_indices)
+        outer = lay
+        lay = self._section(outer, "Display")
+        self.toggle_indices_button = QCheckBox("Atom indices")
+        self.toggle_indices_button.setChecked(self.show_atom_indices)
+        self.toggle_indices_button.toggled.connect(self._set_atom_indices)
         lay.addWidget(self.toggle_indices_button)
+        self.show_bonds_checkbox = QCheckBox("Bonds")
+        self.show_bonds_checkbox.setChecked(True)
+        self.show_bonds_checkbox.setToolTip(
+            "Hide the bonds in the 3D view. The editor keeps them; Apply to\n"
+            "MoleditPy and closing the panel hand MoleditPy the bonded structure."
+        )
+        self.show_bonds_checkbox.toggled.connect(self._on_show_bonds)
+        lay.addWidget(self.show_bonds_checkbox)
+        lay = self._section(outer, "Camera")
         self.reset_camera_button = QPushButton("Reset Camera")
         self.reset_camera_button.clicked.connect(self._reset_camera)
         lay.addWidget(self.reset_camera_button)
@@ -492,9 +517,8 @@ class CellEditorPanel(QWidget):
             self.camera_buttons[label] = btn
         lay.addWidget(cam_group)
 
-        lay.addSpacing(12)
-        lay.addWidget(QLabel("=== Symmetry Elements ==="))
-        self.elements_master = QCheckBox("Show symmetry elements")
+        lay = self._section(outer, "Symmetry Elements")
+        self.elements_master = QCheckBox("Show")
         self.elements_master.setChecked(False)
         self.elements_master.stateChanged.connect(self._refresh_elements)
         lay.addWidget(self.elements_master)
@@ -580,7 +604,7 @@ class CellEditorPanel(QWidget):
         self._pending_pick = None
         self._remove_filter()
         self.scene.set_enabled(False)
-        if self.model is not None and self._supercell_active():
+        if self.model is not None and (self._supercell_active() or not self._bonds_shown()):
             display = self.model.generated()
             mol = host.mol_from_model(self.model, source_mol=self._source_mol)
             self._source_mol = mol
@@ -640,6 +664,9 @@ class CellEditorPanel(QWidget):
         mol = host.mol_from_model(self.model, source_mol=self._source_mol)
         self.context.current_molecule = mol
         self._source_mol = mol
+        if not self._bonds_shown():
+            with QSignalBlocker(self.show_bonds_checkbox):
+                self.show_bonds_checkbox.setChecked(True)
         if self._active:
             self.scene.refresh_overlays()
         try:
@@ -693,7 +720,7 @@ class CellEditorPanel(QWidget):
             else:
                 mol = host.mol_from_model(self.model, source_mol=self._source_mol)
             self._source_mol = mol
-            self.scene.push_structure(mol, elements, cart, self.model.cell)
+            self.scene.push_structure(self._shown(mol), elements, cart, self.model.cell)
         else:
             self.scene.set_display(elements, cart, self.model.cell)
         self._refresh_highlights()
@@ -1716,8 +1743,25 @@ class CellEditorPanel(QWidget):
     # ======================================================================
 
     def toggle_atom_indices(self) -> None:
-        self.show_atom_indices = not self.show_atom_indices
+        self._set_atom_indices(not self.show_atom_indices)
+
+    def _set_atom_indices(self, shown: bool) -> None:
+        self.show_atom_indices = bool(shown)
+        with QSignalBlocker(self.toggle_indices_button):
+            self.toggle_indices_button.setChecked(self.show_atom_indices)
         self.redraw()
+
+    def _bonds_shown(self) -> bool:
+        checkbox = getattr(self, "show_bonds_checkbox", None)
+        return checkbox is None or checkbox.isChecked()
+
+    def _shown(self, mol):
+        """The molecule as displayed: without bonds while they are hidden."""
+        return mol if self._bonds_shown() else host.without_bonds(mol)
+
+    def _on_show_bonds(self, _checked=None) -> None:
+        if self.model is not None:
+            self.redraw()
 
     def set_camera_along_axis(self, label: str) -> None:
         if self.model is None:

@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -45,9 +46,18 @@ def _int(value, low, high):
     return box
 
 
-def _heading(text):
-    label = QLabel(f"=== {text} ===")
-    return label
+def _box(lay, title):
+    box = QGroupBox(title)
+    inner = QVBoxLayout(box)
+    inner.setSpacing(6)
+    lay.addWidget(box)
+    return inner
+
+
+def _wrap(text, width=60):
+    import textwrap
+
+    return "\n".join(textwrap.wrap(text, width))
 
 
 def _note(text):
@@ -68,15 +78,11 @@ class BuildTab(QScrollArea):
         body = QWidget()
         lay = QVBoxLayout(body)
         lay.setAlignment(Qt.AlignmentFlag.AlignTop)
-        lay.setSpacing(6)
+        lay.setSpacing(8)
         self._build_prototype(lay)
-        lay.addSpacing(10)
         self._build_symmetry(lay)
-        lay.addSpacing(10)
         self._build_matrix(lay)
-        lay.addSpacing(10)
         self._build_slab(lay)
-        lay.addSpacing(10)
         self._build_vacuum(lay)
         self.setWidget(body)
         self._on_prototype_changed()
@@ -84,7 +90,7 @@ class BuildTab(QScrollArea):
     # -- prototype -----------------------------------------------------------
 
     def _build_prototype(self, lay):
-        lay.addWidget(_heading("Crystal Prototype"))
+        lay = _box(lay, "Crystal Prototype")
         self.proto_combo = QComboBox()
         for proto in builder.PROTOTYPES:
             self.proto_combo.addItem(proto.name)
@@ -155,7 +161,7 @@ class BuildTab(QScrollArea):
     # -- symmetry ------------------------------------------------------------
 
     def _build_symmetry(self, lay):
-        lay.addWidget(_heading("Symmetry and Reduction"))
+        lay = _box(lay, "Symmetry and Reduction")
         row = QHBoxLayout()
         row.addWidget(QLabel("Tolerance:"))
         self.symprec = _double(0.001, 0.00001, 0.5, 0.001, 5, " Å")
@@ -207,7 +213,7 @@ class BuildTab(QScrollArea):
     # -- supercell matrix ----------------------------------------------------
 
     def _build_matrix(self, lay):
-        lay.addWidget(_heading("Supercell Matrix"))
+        lay = _box(lay, "Supercell Matrix")
         grid = QGridLayout()
         self.matrix_spins = []
         for i, axis in enumerate(("a'", "b'", "c'")):
@@ -251,10 +257,7 @@ class BuildTab(QScrollArea):
         if det == 0:
             self.det_label.setText("Determinant 0: the vectors are not independent.")
         else:
-            self.det_label.setText(
-                f"Determinant {det}: {abs(det)} times the atoms. Rows give the new vectors "
-                "in terms of a, b, c."
-            )
+            self.det_label.setText(f"Determinant {det}: {abs(det)}× the atoms.")
         self.apply_matrix_button.setEnabled(det != 0)
 
     def apply_matrix(self):
@@ -264,7 +267,7 @@ class BuildTab(QScrollArea):
     # -- slab ------------------------------------------------------------------
 
     def _build_slab(self, lay):
-        lay.addWidget(_heading("Surface Slab"))
+        lay = _box(lay, "Surface Slab")
         grid = QGridLayout()
         self.miller = []
         for i, name in enumerate("hkl"):
@@ -280,16 +283,14 @@ class BuildTab(QScrollArea):
         grid.addWidget(self.slab_vacuum, 1, 3, 1, 3)
         lay.addLayout(grid)
         lay.addWidget(
-            _note(
-                "Miller indices refer to the current cell (the conventional cell after "
-                "Build Prototype or Find Symmetry). The slab is cut from the primitive "
-                "cell for the smallest surface cell; layers count repeats of that plane, "
-                "c is normal to the surface and the slab is centred. Enlarge the surface "
-                "afterwards with the supercell matrix, and shift the atoms first to choose "
-                "the termination."
-            )
+            _note("Miller indices of the current cell; layers count plane repeats.")
         )
         self.slab_button = QPushButton("Build Slab")
+        self.slab_button.setToolTip(
+            _wrap(
+                "Miller indices refer to the current cell (the conventional cell after Build Prototype or Find Symmetry). The slab is cut from the primitive cell for the smallest surface cell; layers count repeats of that plane, c is normal to the surface and the slab is centred. Enlarge the surface afterwards with the supercell matrix, and shift the atoms first to choose the termination."
+            )
+        )
         self.slab_button.clicked.connect(self.build_slab)
         lay.addWidget(self.slab_button)
 
@@ -301,7 +302,7 @@ class BuildTab(QScrollArea):
     # -- vacuum ----------------------------------------------------------------
 
     def _build_vacuum(self, lay):
-        lay.addWidget(_heading("Vacuum"))
+        lay = _box(lay, "Vacuum")
         row = QHBoxLayout()
         self.vacuum_axis = QComboBox()
         self.vacuum_axis.addItems(["a", "b", "c"])
@@ -315,14 +316,12 @@ class BuildTab(QScrollArea):
         row.addWidget(self.vacuum_gap)
         row.addWidget(self.vacuum_centre)
         lay.addLayout(row)
-        lay.addWidget(
-            _note(
-                "Sets the cell along one axis so that this gap separates the atoms from "
-                "their periodic images, measured normal to the other two vectors. For "
-                "slabs, 2D layers and isolated molecules."
+        self.vacuum_button = QPushButton("Set Vacuum")
+        self.vacuum_button.setToolTip(
+            _wrap(
+                "Sets the cell along one axis so that this gap separates the atoms from their periodic images, measured normal to the other two vectors. For slabs, 2D layers and isolated molecules."
             )
         )
-        self.vacuum_button = QPushButton("Set Vacuum")
         self.vacuum_button.clicked.connect(self.set_vacuum)
         lay.addWidget(self.vacuum_button)
 

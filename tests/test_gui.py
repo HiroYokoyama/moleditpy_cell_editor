@@ -649,3 +649,38 @@ def test_export_and_load_poscar(app, tmp_path, monkeypatch):
     finally:
         panel.set_active(False)
         panel.close()
+
+
+def test_hiding_bonds_is_display_only(app):
+    context, _mw, _plotter = make_rig(make_water_mol(cell=np.eye(3) * 10.0))
+    panel = make_panel(context)
+    try:
+        assert context.current_molecule.GetNumBonds() == 2
+        panel.show_bonds_checkbox.setChecked(False)
+        assert context.current_molecule.GetNumBonds() == 0
+        assert len(panel.model.bonds) == 2  # the editor keeps them
+        panel.build_tab.set_matrix([[2, 0, 0], [0, 1, 0], [0, 0, 1]])
+        panel.build_tab.apply_matrix_button.click()
+        assert context.current_molecule.GetNumBonds() == 0
+        panel.apply_to_host()  # commits the bonded structure
+        assert context.current_molecule.GetNumBonds() == 4
+        assert panel.show_bonds_checkbox.isChecked()
+        panel.show_bonds_checkbox.setChecked(False)
+        panel.set_active(False)  # closing hands back the bonds
+        assert context.current_molecule.GetNumBonds() == 4
+    finally:
+        panel.set_active(False)
+        panel.close()
+
+
+def test_view_toggles_are_checkboxes(app):
+    context, _mw, _plotter = make_rig(make_water_mol())
+    panel = make_panel(context)
+    try:
+        panel.toggle_indices_button.setChecked(False)
+        assert not panel.show_atom_indices
+        panel.toggle_atom_indices()
+        assert panel.show_atom_indices and panel.toggle_indices_button.isChecked()
+    finally:
+        panel.set_active(False)
+        panel.close()

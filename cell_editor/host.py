@@ -103,6 +103,16 @@ def model_from_mol(mol) -> EditorModel:
     return model
 
 
+def without_bonds(mol):
+    """A copy of *mol* with every bond removed, for a bond-free display."""
+    if mol is None or mol.GetNumBonds() == 0:
+        return mol
+    editable = Chem.RWMol(mol)
+    for bond in list(editable.GetBonds())[::-1]:
+        editable.RemoveBond(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx())
+    return editable.GetMol()
+
+
 def mol_from_model(model: EditorModel, source_mol=None):
     """Build the molecule handed back to the host: the full generated cell.
 
