@@ -16,6 +16,7 @@ redraw reappears at the plugin's next refresh.
 
 from __future__ import annotations
 
+import logging
 import time
 
 import numpy as np
@@ -29,6 +30,7 @@ BOX_AXIS_LABEL_NAME = ACTOR_PREFIX + "_box_label_{}"
 BOX_ORIGIN_NAME = ACTOR_PREFIX + "_box_origin"
 LABELS_NAME = ACTOR_PREFIX + "_atom_labels"
 SELECTION_NAME = ACTOR_PREFIX + "_selection"
+PRIMARY_SELECTION_NAME = ACTOR_PREFIX + "_selection_primary"
 ELEMENT_NAME = ACTOR_PREFIX + "_element_{}"
 
 _AXIS_COLORS = {2: "#E69F00", 3: "#009E73", 4: "#0072B2", 6: "#CC79A7"}
@@ -90,6 +92,7 @@ class HostScene:
         self._box_cell: np.ndarray | None = None
         self._labels_enabled = False
         self._selection_indices: tuple = ()
+        self._primary_indices: tuple = ()
         self._symmetry_elements: list = []
         self._elements_cell: np.ndarray | None = None
         self._drag_last_redraw = 0.0
@@ -251,8 +254,10 @@ class HostScene:
     def set_labels_enabled(self, enabled: bool) -> None:
         self._labels_enabled = bool(enabled)
 
-    def set_selection(self, indices) -> None:
+    def set_selection(self, indices, primary=()) -> None:
+        """Highlight *indices*; *primary* ones (the atom being edited) stand out."""
         self._selection_indices = tuple(int(i) for i in indices)
+        self._primary_indices = tuple(int(i) for i in primary)
         self.refresh_overlays()
 
     def set_symmetry_elements(self, elements, cell) -> None:
@@ -267,6 +272,7 @@ class HostScene:
 
     def clear_overlays(self) -> None:
         self._selection_indices = ()
+        self._primary_indices = ()
         self._symmetry_elements = []
         self._elements_cell = None
         self._labels_enabled = False
@@ -362,20 +368,27 @@ class HostScene:
             pass
 
     def _add_selection(self, plotter) -> None:
-        indices = [
-            i for i in self._selection_indices if 0 <= i < len(self._display_positions)
+        count = len(self._display_positions)
+        primary = [i for i in self._primary_indices if 0 <= i < count]
+        others = [
+            i for i in self._selection_indices if 0 <= i < count and i not in primary
         ]
-        if not indices:
-            return
-        radii = [geometry.vdw_radius(self._display_elements[i]) * 0.39 for i in indices]
-        try:
-            glyphs = _glyph_mesh(self._display_positions[indices], radii)
-            plotter.add_mesh(
-                glyphs, color="yellow", opacity=0.3, pickable=False, name=SELECTION_NAME,
-            )
-            self._track(SELECTION_NAME)
-        except Exception:
-            pass
+        # The host draws atoms at 0.3 x the vdW radius; the halo must clear that.
+        for name, indices, scale, colour, opacity in (
+            (SELECTION_NAME, others, 0.42, "yellow", 0.45),
+            (PRIMARY_SELECTION_NAME, primary, 0.48, "orange", 0.6),
+        ):
+            if not indices:
+                continue
+            radii = [geometry.vdw_radius(self._display_elements[i]) * scale for i in indices]
+            try:
+                glyphs = _glyph_mesh(self._display_positions[indices], radii)
+                plotter.add_mesh(
+                    glyphs, color=colour, opacity=opacity, pickable=False, name=name,
+                )
+                self._track(name)
+            except Exception:
+                logging.debug("Selection highlight %s failed", name, exc_info=True)
 
     def _add_elements(self, plotter, elements, cell: np.ndarray) -> None:
         for index, element in enumerate(elements):

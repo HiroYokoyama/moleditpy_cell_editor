@@ -313,7 +313,9 @@ def test_launch_docks_right_pushes_structure_and_overlays(app):
         names = overlay_names(plotter)
         assert {BOX_LINE_NAME.format(i) for i in range(12)} <= names
         assert BOX_ORIGIN_NAME in names
-        assert LABELS_NAME in names
+        assert LABELS_NAME not in names  # atom numbers are off by default
+        panel.toggle_indices_button.setChecked(True)
+        assert LABELS_NAME in overlay_names(plotter)
         assert [entry for entry, _f in plotter.filter_log] == ["install"]
     finally:
         main_window.close()
@@ -567,7 +569,7 @@ def test_initialize_registers_menu_action(app):
     cell_editor.initialize(context)
     assert [path for path, _fn in context.menu_actions] == ["3D Edit/Cell Editor..."]
     assert cell_editor.PLUGIN_NAME == "Cell Editor"
-    assert cell_editor.PLUGIN_VERSION == "0.4.0"
+    assert cell_editor.PLUGIN_VERSION == "0.5.0"
 
 
 def test_build_tab_prototype_symmetry_and_undo(app):
@@ -677,10 +679,79 @@ def test_view_toggles_are_checkboxes(app):
     context, _mw, _plotter = make_rig(make_water_mol())
     panel = make_panel(context)
     try:
-        panel.toggle_indices_button.setChecked(False)
-        assert not panel.show_atom_indices
+        assert not panel.show_atom_indices and not panel.toggle_indices_button.isChecked()
         panel.toggle_atom_indices()
         assert panel.show_atom_indices and panel.toggle_indices_button.isChecked()
+    finally:
+        panel.set_active(False)
+        panel.close()
+
+
+def test_table_row_selection_highlights_the_atom(app):
+    pytest.importorskip("spglib")
+    from cell_editor.render import PRIMARY_SELECTION_NAME
+
+    context, _mw, plotter = make_rig(make_water_mol())
+    panel = make_panel(context)
+    try:
+        tab = panel.build_tab
+        tab.proto_combo.setCurrentText("Rocksalt (NaCl)")
+        tab.build_proto_button.click()
+        panel.control_tabs.setCurrentIndex(panel._EDIT_TAB_INDEX)
+        na = panel.model.elements.index("Na")
+        panel._atom_table.selectRow(na)
+        names = overlay_names(plotter)
+        assert PRIMARY_SELECTION_NAME in names  # the atom being edited
+        assert SELECTION_NAME in names  # its symmetry equivalents
+        assert len(panel.scene._primary_indices) == 1
+        assert len(panel.scene._selection_indices) == 4
+        primary = panel.scene._primary_indices[0]
+        assert panel._current_display.source[primary] == na
+    finally:
+        panel.set_active(False)
+        panel.close()
+
+
+def test_replace_element_in_a_symmetric_cell(app):
+    pytest.importorskip("spglib")
+    context, _mw, _plotter = make_rig(make_water_mol())
+    panel = make_panel(context)
+    try:
+        tab = panel.build_tab
+        tab.proto_combo.setCurrentText("Rocksalt (NaCl)")
+        tab.build_proto_button.click()
+        items = [panel.replace_from_combo.itemText(i) for i in range(panel.replace_from_combo.count())]
+        assert items == ["Cl (1)", "Na (1)"]
+        panel.replace_from_combo.setCurrentIndex(1)
+        panel.replace_to_edit.setText("k")
+        before = context.checkpoints
+        panel.replace_button.click()
+        symbols = sorted(atom.GetSymbol() for atom in context.current_molecule.GetAtoms())
+        assert symbols == ["Cl"] * 4 + ["K"] * 4
+        assert panel.model.space_group == 225
+        assert context.checkpoints == before + 1
+        assert "KCl, Z = 4" in panel.summary_label.text()
+        assert [panel.replace_from_combo.itemText(i) for i in range(2)] == ["Cl (1)", "K (1)"]
+        panel.undo()
+        assert sorted(panel.model.elements) == ["Cl", "Na"]
+    finally:
+        panel.set_active(False)
+        panel.close()
+
+
+def test_replace_element_rejects_unknown_symbols(app, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a, **k: warnings.append(a[2])))
+    context, _mw, _plotter = make_rig(make_water_mol())
+    panel = make_panel(context)
+    try:
+        panel.replace_to_edit.setText("Qq")
+        panel.replace_button.click()
+        assert warnings and "Qq" in warnings[0]
+        assert sorted(panel.model.elements) == ["H", "H", "O"]
+        assert not panel.model.can_undo
     finally:
         panel.set_active(False)
         panel.close()

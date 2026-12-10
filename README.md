@@ -5,9 +5,9 @@ parameters, space-group symmetry, and direct manipulation of atoms, plus
 the builders a calculation needs: crystal prototypes, symmetry finding,
 primitive and Niggli cells, supercell matrices, surface slabs and vacuum, and
 export to VASP, Quantum ESPRESSO and extended XYZ.
-Version 0.4.0.
+Version 0.5.0.
 
-![Rutile TiO2 in the Cell Editor: cell parameters, space group P42/mnm, formula, Z and density](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_cell_editor/main/img/main.png)
+![SrTiO3 perovskite shown as a 2 x 2 x 2 supercell: cell parameters, space group Pm-3m, formula, Z and density](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_cell_editor/main/img/main.png)
 
 A MoleditPy plugin port of CelleditPy, Hiro Yokoyama's crystal cell editor.
 
@@ -65,12 +65,38 @@ Every step is one undoable change, and the result goes to MoleditPy at once.
 
 ## Editing atoms
 
-![The atom table in fractional coordinates](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_cell_editor/main/img/edit.png)
+![The atom table in fractional coordinates, with the selected atom highlighted in orange](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_cell_editor/main/img/edit.png)
 
 The **Edit** tab lists the asymmetric unit in a table. Switch between
 fractional (a, b, c) and Cartesian (A) coordinates, edit the element or any
 coordinate, and apply one row or all rows. You can also add and remove atoms
 and set or detect bonds.
+
+**Replace Element** swaps every atom of one element for another, for example
+Pt for Au or Na for K. Positions, bonds and the space group are kept, and
+symmetry equivalents follow. The whole replacement is one undo step.
+
+Selecting a row highlights that atom in the 3D view in orange. Its symmetry
+equivalents in the full cell are highlighted in yellow. Clicking an atom in the
+3D view selects its row.
+
+## Panel layout
+
+The panel has five tabs:
+
+| Tab | What it holds |
+|---|---|
+| **Main** | File (New, Load, Save CIF, Export, Undo/Redo, Apply to MoleditPy), the cell parameters with the formula, Z, volume and density, and the space group with its operations |
+| **Build** | Prototypes, symmetry finding and reduction, the supercell matrix, slabs and vacuum |
+| **Edit** | The atom table, element replacement and the bond editor |
+| **Structure** | Shift, rotate, fit, wrap, complete and delete; the supercell display; and moving one molecule or all atoms |
+| **View** | Atom numbers (off by default), bonds, the camera along a, b, c or a\*, b\*, c\*, and symmetry elements |
+
+![The View tab with bonds hidden](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_cell_editor/main/img/view.png)
+
+**Bonds** in the View tab hides the bonds in the 3D view. This is for display
+only; the editor keeps the bonds. Apply to MoleditPy and closing the panel hand
+MoleditPy the bonded structure.
 
 ## Features
 

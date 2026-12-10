@@ -100,7 +100,7 @@ class CellEditorPanel(QWidget):
         self.model: EditorModel | None = None
         self._source_mol = None
         self.picking_callback = None
-        self.show_atom_indices = True
+        self.show_atom_indices = False
         self._selection_au: list[int] = []
         self._op_highlight: int | None = None
         self._current_display = None
@@ -158,7 +158,7 @@ class CellEditorPanel(QWidget):
         self._build_edit_tab()
         self._build_structure_tab()
         self._build_view_tab()
-        for tab in (self.main_tab, self.edit_tab, self.group_tab, self.view_tab):
+        for tab in (self.main_tab, self.group_tab, self.view_tab):
             tab.layout_.addStretch(1)
         self.control_tabs.currentChanged.connect(self._on_tab_changed)
 
@@ -176,6 +176,7 @@ class CellEditorPanel(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(tab)
         self.control_tabs.addTab(scroll, title)
         return tab
@@ -229,6 +230,9 @@ class CellEditorPanel(QWidget):
             self.apply_to_host,
             "Commit the current cell to MoleditPy as an undo step.",
         )
+        font = self.apply_host_button.font()
+        font.setBold(True)
+        self.apply_host_button.setFont(font)
         files.addWidget(self.apply_host_button)
 
         cell = self._section(lay, "Cell")
@@ -283,6 +287,8 @@ class CellEditorPanel(QWidget):
         group.addWidget(self.ops_header)
         self.ops_list = QListWidget()
         self.ops_list.setMaximumHeight(130)
+        self.ops_list.setUniformItemSizes(True)
+        self.ops_list.setStyleSheet("QListWidget::item { padding: 0px 2px; }")
         self.ops_list.currentRowChanged.connect(self._on_op_selected)
         group.addWidget(self.ops_list)
 
@@ -311,6 +317,7 @@ class CellEditorPanel(QWidget):
             sb = QSpinBox()
             sb.setRange(1, 10)
             sb.setValue(1)
+            sb.setMinimumWidth(48)
             sc_grid.addWidget(QLabel(f"n{axis}:"), 0, i * 2)
             sc_grid.addWidget(sb, 0, i * 2 + 1)
             self.supercell_spinboxes[axis] = sb
@@ -331,6 +338,7 @@ class CellEditorPanel(QWidget):
 
     def _build_edit_tab(self) -> None:
         lay = self.edit_tab.layout_
+        lay.setAlignment(Qt.AlignmentFlag(0))  # let the table grow to the panel height
         mode_row = QHBoxLayout()
         self._coord_mode = QButtonGroup()
         self._coord_xyz_radio = QRadioButton("Cartesian (Å)")
@@ -355,8 +363,9 @@ class CellEditorPanel(QWidget):
         self._atom_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._atom_table.verticalHeader().setVisible(False)
         self._atom_table.setMinimumHeight(220)
+        self._atom_table.setAlternatingRowColors(True)
         self._atom_table.itemSelectionChanged.connect(self._on_table_row_selected)
-        lay.addWidget(self._atom_table)
+        lay.addWidget(self._atom_table, 1)  # the table takes the spare height
 
         atom_btn_row = QGridLayout()
         self._apply_atom_btn = QPushButton("Apply Row")
@@ -371,7 +380,26 @@ class CellEditorPanel(QWidget):
             atom_btn_row.addWidget(btn, index // 2, index % 2)
         lay.addLayout(atom_btn_row)
 
-        lay = self._section(lay, "Bonds")
+        outer = lay
+        rep = self._section(outer, "Replace Element")
+        rep_row = QHBoxLayout()
+        self.replace_from_combo = QComboBox()
+        self.replace_from_combo.setToolTip("An element present in the cell.")
+        self.replace_to_edit = QLineEdit()
+        self.replace_to_edit.setPlaceholderText("e.g. Au")
+        self.replace_to_edit.setMaximumWidth(70)
+        rep_row.addWidget(self.replace_from_combo, 1)
+        rep_row.addWidget(QLabel("→"))
+        rep_row.addWidget(self.replace_to_edit)
+        self.replace_button = self._button(
+            "Replace All",
+            self.replace_element,
+            "Replace every atom of this element (and its symmetry equivalents);\n"
+            "positions and bonds are kept. One undo step.",
+        )
+        rep_row.addWidget(self.replace_button)
+        rep.addLayout(rep_row)
+        lay = self._section(outer, "Bonds")
         self._detect_bond_btn = QPushButton("Detect Bonds (auto)")
         self._detect_bond_btn.setToolTip(
             "Auto-detect bonds using distance cutoffs (mult=1.15).\n"
@@ -406,19 +434,22 @@ class CellEditorPanel(QWidget):
     def _build_structure_tab(self) -> None:
         lay = self.group_tab.layout_
         self._build_structure_operations(lay)
-        lay = self._section(lay, "Move Atoms or a Molecule")
+        outer = lay
+        lay = self._section(outer, "Move One Molecule")
         self.group_control_btn = QPushButton("Pick a Molecule...")
         self.group_control_btn.setToolTip("Click an atom to select its whole molecule, then translate or rotate it.")
         self.group_control_btn.clicked.connect(self.open_group_control)
         lay.addWidget(self.group_control_btn)
 
+        lay = self._section(outer, "Translate All Atoms")
         t_group = QWidget()
         t_layout = QGridLayout(t_group)
-        self.translate_header_label = QLabel("Translation (Fractional):")
+        t_layout.setContentsMargins(0, 0, 0, 0)
+        self.translate_header_label = QLabel("Shift in cell fractions:")
         t_layout.addWidget(self.translate_header_label, 0, 0, 1, 2)
         self._t_mode = QButtonGroup(t_group)
-        self.translate_abc_radio = QRadioButton("ABC mode")
-        self.translate_xyz_radio = QRadioButton("XYZ mode")
+        self.translate_abc_radio = QRadioButton("Fractional")
+        self.translate_xyz_radio = QRadioButton("Cartesian (Å)")
         self.translate_abc_radio.setChecked(True)
         self._t_mode.addButton(self.translate_abc_radio)
         self._t_mode.addButton(self.translate_xyz_radio)
@@ -444,13 +475,15 @@ class CellEditorPanel(QWidget):
         t_layout.addWidget(apply_t, 5, 0, 1, 2)
         lay.addWidget(t_group)
 
+        lay = self._section(outer, "Rotate All Atoms")
         r_group = QWidget()
         r_layout = QGridLayout(r_group)
-        r_layout.addWidget(QLabel("Rotation (degrees):"), 0, 0, 1, 3)
+        r_layout.setContentsMargins(0, 0, 0, 0)
+        r_layout.addWidget(QLabel("Angles in degrees, about the centroid."), 0, 0, 1, 3)
         self._r_mode = QButtonGroup(r_group)
-        self.rotate_abc_radio = QRadioButton("ABC mode")
-        self.rotate_xyz_radio = QRadioButton("XYZ mode")
-        self.rotate_manual_radio = QRadioButton("Manual")
+        self.rotate_abc_radio = QRadioButton("Cell axes")
+        self.rotate_xyz_radio = QRadioButton("Cartesian")
+        self.rotate_manual_radio = QRadioButton("Two atoms")
         self.rotate_abc_radio.setChecked(True)
         for rb in (self.rotate_abc_radio, self.rotate_xyz_radio, self.rotate_manual_radio):
             self._r_mode.addButton(rb)
@@ -539,6 +572,7 @@ class CellEditorPanel(QWidget):
             "Steel-blue: mirror planes. Teal: glide planes. Magenta: inversion centres."
         )
         legend.setWordWrap(True)
+        legend.setStyleSheet("color: gray;")
         lay.addWidget(legend)
 
     # ======================================================================
@@ -759,6 +793,7 @@ class CellEditorPanel(QWidget):
                 f"density {info['density']:.3f} g/cm³"
             )
         self.summary_label.setText(text)
+        self._refresh_replace_combo()
 
     def _refresh_highlights(self) -> None:
         display = self._current_display
@@ -771,7 +806,13 @@ class CellEditorPanel(QWidget):
             indices = np.nonzero(np.isin(display.source, np.array(self._selection_au)))[0]
         else:
             indices = ()
-        self.scene.set_selection(indices)
+        primary = ()
+        edited = self._edit_selected_idx
+        if self._op_highlight is None and edited is not None and edited in self._selection_au:
+            # The atom itself (first image of its source); the rest are equivalents.
+            own = np.nonzero(display.source == edited)[0]
+            primary = own[:1]
+        self.scene.set_selection(indices, primary)
 
     def _mark(self, au_indices) -> None:
         self._selection_au = [int(i) for i in au_indices]
@@ -1530,6 +1571,46 @@ class CellEditorPanel(QWidget):
             f"{count} equivalent(s) in the full cell."
         )
 
+    def _refresh_replace_combo(self) -> None:
+        combo = getattr(self, "replace_from_combo", None)
+        if combo is None or self.model is None:
+            return
+        present = sorted(set(self.model.elements))
+        current = combo.currentText()
+        with QSignalBlocker(combo):
+            combo.clear()
+            for element in present:
+                count = self.model.elements.count(element)
+                combo.addItem(f"{element} ({count})", element)
+            if current:
+                index = combo.findText(current)
+                if index >= 0:
+                    combo.setCurrentIndex(index)
+
+    def replace_element(self) -> None:
+        if self.model is None or self.replace_from_combo.count() == 0:
+            return
+        old = self.replace_from_combo.currentData()
+        new = self.replace_to_edit.text().strip()
+        if not new:
+            QMessageBox.warning(self, "Cell Editor", "Enter the new element.")
+            return
+        if not geometry.is_valid_element(new):
+            QMessageBox.warning(self, "Cell Editor", f"Unknown element: {new}")
+            return
+        new = geometry.normalize_symbol(new)
+        if new == old:
+            return
+        self.model.push_undo()
+        count = self.model.replace_element(old, new)
+        self._source_mol = None
+        self._after_restore()
+        self._notify_host_changed()
+        full = sum(1 for element in self.model.full_cell()[1] if element == new)
+        self.info_label.setText(
+            f"Replaced {old} by {new}: {count} atom(s) in the asymmetric unit, {full} in the cell."
+        )
+
     def _table_atom_data(self, row: int):
         element = geometry.normalize_symbol(self._atom_table.item(row, 1).text())
         if not geometry.is_valid_element(element):
@@ -1626,10 +1707,10 @@ class CellEditorPanel(QWidget):
 
     def _refresh_translate_labels(self) -> None:
         if self.translate_xyz_radio.isChecked():
-            self.translate_header_label.setText("Translation (Angstrom):")
+            self.translate_header_label.setText("Shift in Å:")
             axes = ["X", "Y", "Z"]
         else:
-            self.translate_header_label.setText("Translation (Fractional):")
+            self.translate_header_label.setText("Shift in cell fractions:")
             axes = ["a", "b", "c"]
         for lbl, axis in zip(self.translate_labels, axes):
             lbl.setText(f"{axis}:")

@@ -233,6 +233,22 @@ class EditorModel:
         self.elements[index] = geometry.normalize_symbol(element)
         self.positions[index] = np.asarray(position, dtype=float)
 
+    def replace_element(self, old: str, new: str) -> int:
+        """Replace every *old* atom of the asymmetric unit by *new*; returns the count.
+
+        Positions and bonds are kept, so this substitutes one element for
+        another (an isovalent analogue, or a fully substituted alloy end member).
+        """
+        old, new = geometry.normalize_symbol(old), geometry.normalize_symbol(new)
+        if not geometry.is_valid_element(new):
+            raise ValueError(f"Unknown element: {new}")
+        count = 0
+        for index, element in enumerate(self.elements):
+            if element == old:
+                self.elements[index] = new
+                count += 1
+        return count
+
     def add_atom(self, element: str, position) -> int:
         self.elements.append(geometry.normalize_symbol(element))
         self.positions = np.vstack([self.positions, np.asarray(position, dtype=float).reshape(1, 3)])

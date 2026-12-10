@@ -36,6 +36,7 @@ def _double(value, low, high, step, decimals=3, suffix=""):
     box.setValue(value)
     if suffix:
         box.setSuffix(suffix)
+    box.setMinimumWidth(70)  # narrow panels: below the size hint of wide ranges
     return box
 
 
@@ -43,6 +44,7 @@ def _int(value, low, high):
     box = QSpinBox()
     box.setRange(low, high)
     box.setValue(value)
+    box.setMinimumWidth(58)
     return box
 
 
@@ -75,6 +77,7 @@ class BuildTab(QScrollArea):
         self.panel = panel
         self.setWidgetResizable(True)
         self.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         body = QWidget()
         lay = QVBoxLayout(body)
         lay.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -96,24 +99,28 @@ class BuildTab(QScrollArea):
             self.proto_combo.addItem(proto.name)
         self.proto_combo.currentIndexChanged.connect(self._on_prototype_changed)
         lay.addWidget(self.proto_combo)
-        grid = QGridLayout()
+        elements = QHBoxLayout()
+        elements.addWidget(QLabel("Elements:"))
         self.element_edits = []
-        for i, slot in enumerate("ABC"):
+        for _slot in "ABC":
             edit = QLineEdit()
-            edit.setMaximumWidth(60)
-            grid.addWidget(QLabel(f"{slot}:"), 0, i * 2)
-            grid.addWidget(edit, 0, i * 2 + 1)
+            edit.setMinimumWidth(30)
+            elements.addWidget(edit, 1)
             self.element_edits.append(edit)
+        lay.addLayout(elements)
+        grid = QGridLayout()
         self.proto_a = _double(3.6, 0.5, 100.0, 0.01, 4, " Å")
         self.proto_c = _double(5.0, 0.5, 200.0, 0.01, 4, " Å")
         self.proto_u = _double(0.3, 0.0, 1.0, 0.001, 4)
-        grid.addWidget(QLabel("a:"), 1, 0)
-        grid.addWidget(self.proto_a, 1, 1, 1, 2)
+        grid.addWidget(QLabel("a:"), 0, 0)
+        grid.addWidget(self.proto_a, 0, 1)
         self.proto_c_label = QLabel("c:")
-        grid.addWidget(self.proto_c_label, 1, 3)
-        grid.addWidget(self.proto_c, 1, 4, 1, 2)
-        grid.addWidget(QLabel("u:"), 2, 0)
-        grid.addWidget(self.proto_u, 2, 1, 1, 2)
+        grid.addWidget(self.proto_c_label, 0, 2)
+        grid.addWidget(self.proto_c, 0, 3)
+        grid.addWidget(QLabel("u:"), 1, 0)
+        grid.addWidget(self.proto_u, 1, 1)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
         lay.addLayout(grid)
         self.proto_note = _note("")
         lay.addWidget(self.proto_note)
@@ -139,12 +146,10 @@ class BuildTab(QScrollArea):
         self.proto_u.setEnabled(proto.u is not None)
         if proto.u is not None:
             self.proto_u.setValue(proto.u)
-        text = f"Space group {proto.space_group}, {proto.atoms} atoms in the cell."
+        text = f"Space group {proto.space_group}, {proto.atoms} atoms in the cell"
         if proto.layer:
-            text += " A 2D layer; the spacing is the c axis (layer plus vacuum)."
-        self.proto_note.setText(
-            text + " Default lattice constants are experimental values."
-        )
+            text += "; 2D layer, c = layer spacing"
+        self.proto_note.setText(text + ". Defaults are experimental lattice constants.")
 
     def build_prototype(self):
         proto = builder.PROTOTYPES[self.proto_combo.currentIndex()]
@@ -215,23 +220,29 @@ class BuildTab(QScrollArea):
     def _build_matrix(self, lay):
         lay = _box(lay, "Supercell Matrix")
         grid = QGridLayout()
+        for j, base in enumerate(("× a", "× b", "× c")):
+            header = QLabel(base)
+            header.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            grid.addWidget(header, 0, 1 + j)
         self.matrix_spins = []
         for i, axis in enumerate(("a'", "b'", "c'")):
-            grid.addWidget(QLabel(f"{axis} ="), i, 0)
+            grid.addWidget(QLabel(f"{axis} ="), i + 1, 0)
             row = []
-            for j, base in enumerate(("a", "b", "c")):
+            for j in range(3):
                 spin = _int(1 if i == j else 0, -20, 20)
+                spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 spin.valueChanged.connect(self._update_det)
-                grid.addWidget(spin, i, 1 + j * 2)
-                grid.addWidget(QLabel(base), i, 2 + j * 2)
+                grid.addWidget(spin, i + 1, 1 + j)
                 row.append(spin)
             self.matrix_spins.append(row)
+        for j in range(3):
+            grid.setColumnStretch(1 + j, 1)
         lay.addLayout(grid)
         presets = QHBoxLayout()
         for label, matrix in (
             ("Identity", [[1, 0, 0], [0, 1, 0], [0, 0, 1]]),
             ("√2×√2", [[1, -1, 0], [1, 1, 0], [0, 0, 1]]),
-            ("√3×√3 (hex)", [[2, 1, 0], [-1, 1, 0], [0, 0, 1]]),
+            ("√3×√3", [[2, 1, 0], [-1, 1, 0], [0, 0, 1]]),
         ):
             button = QPushButton(label)
             button.clicked.connect(lambda _c=False, m=matrix: self.set_matrix(m))
@@ -272,6 +283,8 @@ class BuildTab(QScrollArea):
         self.miller = []
         for i, name in enumerate("hkl"):
             spin = _int(1 if name == "l" else 0, -9, 9)
+            spin.setMinimumWidth(64)
+            spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
             grid.addWidget(QLabel(f"{name}:"), 0, i * 2)
             grid.addWidget(spin, 0, i * 2 + 1)
             self.miller.append(spin)
@@ -279,8 +292,8 @@ class BuildTab(QScrollArea):
         self.slab_vacuum = _double(15.0, 0.0, 200.0, 1.0, 2, " Å")
         grid.addWidget(QLabel("Layers:"), 1, 0)
         grid.addWidget(self.slab_layers, 1, 1)
-        grid.addWidget(QLabel("Vacuum:"), 1, 2)
-        grid.addWidget(self.slab_vacuum, 1, 3, 1, 3)
+        grid.addWidget(QLabel("Vacuum:"), 2, 0)
+        grid.addWidget(self.slab_vacuum, 2, 1, 1, 3)
         lay.addLayout(grid)
         lay.addWidget(
             _note("Miller indices of the current cell; layers count plane repeats.")
@@ -303,18 +316,18 @@ class BuildTab(QScrollArea):
 
     def _build_vacuum(self, lay):
         lay = _box(lay, "Vacuum")
-        row = QHBoxLayout()
+        row = QGridLayout()
         self.vacuum_axis = QComboBox()
         self.vacuum_axis.addItems(["a", "b", "c"])
         self.vacuum_axis.setCurrentIndex(2)
         self.vacuum_gap = _double(15.0, 0.0, 200.0, 1.0, 2, " Å")
         self.vacuum_centre = QCheckBox("Centre")
         self.vacuum_centre.setChecked(True)
-        row.addWidget(QLabel("Axis:"))
-        row.addWidget(self.vacuum_axis)
-        row.addWidget(QLabel("Gap:"))
-        row.addWidget(self.vacuum_gap)
-        row.addWidget(self.vacuum_centre)
+        row.addWidget(QLabel("Axis:"), 0, 0)
+        row.addWidget(self.vacuum_axis, 0, 1)
+        row.addWidget(self.vacuum_centre, 0, 2)
+        row.addWidget(QLabel("Gap:"), 1, 0)
+        row.addWidget(self.vacuum_gap, 1, 1, 1, 2)
         lay.addLayout(row)
         self.vacuum_button = QPushButton("Set Vacuum")
         self.vacuum_button.setToolTip(

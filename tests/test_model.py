@@ -223,3 +223,13 @@ def test_display_bonds_symmetry_detected():
     # Display bonds come from distance detection, not the AU bond list:
     # the two Fe images sit at the bcc nearest-neighbour distance.
     assert model.display_bonds(display) == [(0, 1, 1)]
+
+
+def test_replace_element_counts_and_keeps_positions():
+    model = EditorModel(elements=["Pt", "Pt", "O"], positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
+    before = model.positions.copy()
+    assert model.replace_element("pt", "au") == 2
+    assert model.elements == ["Au", "Au", "O"]
+    assert np.allclose(model.positions, before)
+    with pytest.raises(ValueError):
+        model.replace_element("O", "Xx")
