@@ -12,7 +12,8 @@ authors:
   - family-names: "Yokoyama"
     given-names: "Hiromichi"
 license: GPL-3.0-or-later
-version: "0.5.3"
+version: "0.5.4"
 date-released: "2026-12-14"
+doi: "10.5281/zenodo.25158997"
 repository-code: "https://github.com/HiroYokoyama/moleditpy_cell_editor"
 url: "https://github.com/HiroYokoyama/moleditpy_cell_editor"

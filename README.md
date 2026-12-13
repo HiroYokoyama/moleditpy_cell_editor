@@ -7,7 +7,7 @@ parameters, space-group symmetry, and direct manipulation of atoms, plus
 the builders a calculation needs: crystal prototypes, symmetry finding,
 primitive and Niggli cells, supercell matrices, surface slabs and vacuum, and
 export to VASP, Quantum ESPRESSO and extended XYZ.
-Version 0.5.3.
+Version 0.5.4.
 
 ![SrTiO3 perovskite shown as a 2 x 2 x 2 supercell: cell parameters, space group Pm-3m, formula, Z and density](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_cell_editor/main/img/main.png)
 

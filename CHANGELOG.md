@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.4 — 2026-12-14
+
+- Added the Zenodo DOI badge to the README (concept DOI
+  [10.5281/zenodo.25158997](https://doi.org/10.5281/zenodo.25158997), first
+  archived from v0.5.3) so the shipped package README carries it. No
+  functional changes.
+
 ## 0.5.3 — 2026-12-14
 
 - Metadata release for Zenodo archiving: added `CITATION.cff` so releases
