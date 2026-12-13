@@ -240,9 +240,11 @@ def constraints(number: int) -> dict:
         return {"length_groups": free_lengths, "angle_groups": free_angles, "angle_fixed": (90.0, 90.0, 90.0)}
     if system == "Tetragonal":
         return {"length_groups": (0, 0, 1), "angle_groups": free_angles, "angle_fixed": (90.0, 90.0, 90.0)}
-    if system == "Rhombohedral":
-        return {"length_groups": (0, 0, 0), "angle_groups": (0, 0, 0), "angle_fixed": (None, None, None)}
-    if system == "Hexagonal":
+    if system in ("Rhombohedral", "Hexagonal"):
+        # _hall_for selects hexagonal axes ("H") for R-centered trigonal groups
+        # (146, 148, 155, 160, 161, 166, 167), and primitive trigonal groups
+        # always use hexagonal axes; all 25 groups 143-167 therefore require
+        # hexagonal cell constraints (a = b, alpha = beta = 90, gamma = 120).
         return {"length_groups": (0, 0, 1), "angle_groups": free_angles, "angle_fixed": (90.0, 90.0, 120.0)}
     return {"length_groups": (0, 0, 0), "angle_groups": free_angles, "angle_fixed": (90.0, 90.0, 90.0)}
 

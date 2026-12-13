@@ -73,11 +73,26 @@ def test_constraints_per_system():
     monoclinic = symmetry.constraints(14)
     assert monoclinic["angle_fixed"] == (90.0, None, 90.0)
     rhombohedral = symmetry.constraints(155)
-    assert rhombohedral["length_groups"] == (0, 0, 0)
-    assert rhombohedral["angle_groups"] == (0, 0, 0)
-    assert rhombohedral["angle_fixed"] == (None, None, None)
+    assert rhombohedral["length_groups"] == (0, 0, 1)
+    assert rhombohedral["angle_fixed"] == (90.0, 90.0, 120.0)
     triclinic = symmetry.constraints(2)
     assert triclinic["angle_fixed"] == (None, None, None)
+
+
+def test_all_230_space_groups_preserve_metric_tensor():
+    from cell_editor import geometry
+
+    for number in range(1, 231):
+        lengths, angles = symmetry.apply_constraints(
+            number, (5.1, 6.2, 7.3), (82.0, 86.0, 94.0)
+        )
+        cell = geometry.cellpar_to_cell(lengths, angles)
+        metric = cell @ cell.T
+        rotations, _ = symmetry.operations_for(number)
+        for rot in rotations:
+            assert np.allclose(rot.T @ metric @ rot, metric, atol=1e-8), (
+                f"Space group {number} rotation does not preserve constrained metric tensor"
+            )
 
 
 def test_apply_constraints_cubic_averages():
