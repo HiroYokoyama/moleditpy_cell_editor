@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.5 — 2026-12-14
+
+- Metadata release: normalised `CITATION.cff` (Hiromichi Yokoyama as the sole author) so Zenodo archives the release with the correct creator. No functional changes.
+
 ## 0.5.4 — 2026-12-14
 
 - Added the Zenodo DOI badge to the README (concept DOI

@@ -1,19 +1,11 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
-title: "Cell Editor: a MoleditPy plugin for crystal cell editing"
-abstract: >-
-  A MoleditPy plugin for editing the current molecule as a crystal:
-  unit-cell parameters, space-group symmetry, and direct manipulation
-  of atoms, plus builders for crystal prototypes, symmetry finding,
-  primitive and Niggli cells, supercell matrices, surface slabs and
-  vacuum, and export to VASP, Quantum ESPRESSO and extended XYZ.
 type: software
+title: "Cell Editor"
 authors:
   - family-names: "Yokoyama"
     given-names: "Hiromichi"
-license: GPL-3.0-or-later
-version: "0.5.4"
+version: "0.5.5"
 date-released: "2026-12-14"
-doi: "10.5281/zenodo.25158997"
+license: "GPL-3.0-or-later"
 repository-code: "https://github.com/HiroYokoyama/moleditpy_cell_editor"
-url: "https://github.com/HiroYokoyama/moleditpy_cell_editor"
