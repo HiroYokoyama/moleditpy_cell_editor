@@ -1,5 +1,7 @@
 # Cell Editor
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25158997.svg)](https://doi.org/10.5281/zenodo.25158997)
+
 A MoleditPy plugin for editing the current molecule as a crystal: unit-cell
 parameters, space-group symmetry, and direct manipulation of atoms, plus
 the builders a calculation needs: crystal prototypes, symmetry finding,
