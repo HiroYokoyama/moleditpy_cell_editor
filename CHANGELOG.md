@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.3 — 2026-12-14
+
+- Metadata release for Zenodo archiving: added `CITATION.cff` so releases
+  are archived with a DOI and can be cited. No functional changes.
+
 ## 0.5.2 — 2026-12-13
 
 - **Wrong results, 0.5.1 and earlier: trigonal/rhombohedral space groups (143–167) applied rhombohedral cell constraints (`a = b = c`, `α = β = γ`) while generating symmetry operations in hexagonal axes (`a = b`, `α = β = 90°`, `γ = 120°`).** For all 25 trigonal groups (`P 3` through `R -3 c`), the 3-fold rotation around `c` was not an isometry of the constrained cell, distorting generated structures (e.g. quartz `P 31 2 1`, corundum/calcite `R -3 c`). All groups 143–167 now enforce hexagonal cell constraints matching their symmetry operations, verified by `R^T G R = G` across all 230 space groups.

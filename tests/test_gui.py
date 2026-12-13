@@ -569,7 +569,7 @@ def test_initialize_registers_menu_action(app):
     cell_editor.initialize(context)
     assert [path for path, _fn in context.menu_actions] == ["3D Edit/Cell Editor..."]
     assert cell_editor.PLUGIN_NAME == "Cell Editor"
-    assert cell_editor.PLUGIN_VERSION == "0.5.2"
+    assert cell_editor.PLUGIN_VERSION == "0.5.3"
 
 
 def test_build_tab_prototype_symmetry_and_undo(app):
