@@ -193,3 +193,79 @@ def test_matrix_supercell_of_a_slab_keeps_boundary_atoms():
         slab.cell, edge, slab.elements, [[3, 0, 0], [0, 1, 0], [0, 0, 1]]
     )
     assert len(again.elements) == 3 * len(slab.elements)
+
+
+def _handedness(cell, frac):
+    cart = np.asarray(frac) @ np.asarray(cell)
+    return np.sign(np.linalg.det(cart[1:4] - cart[0]))
+
+
+CHIRAL = np.array([[0.1, 0.1, 0.1], [0.3, 0.1, 0.1], [0.1, 0.25, 0.1], [0.1, 0.1, 0.4]])
+
+
+def test_left_handed_cells_keep_the_chirality():
+    elements = ["C", "F", "Cl", "Br"]
+    cell = np.diag([10.0, 11.0, 12.0])
+    before = _handedness(cell, CHIRAL)
+    swapped = builder.matrix_supercell(cell, CHIRAL, elements, [[0, 1, 0], [1, 0, 0], [0, 0, 1]])
+    order = [swapped.elements.index(e) for e in elements]
+    assert _handedness(swapped.cell, swapped.frac[order]) == before
+    assert "reversed" in swapped.note
+    text = builder.write_poscar(cell[[1, 0, 2]], CHIRAL[:, [1, 0, 2]], elements)
+    loaded = builder.read_poscar(text)
+    assert _handedness(loaded.cell, loaded.frac) == before
+
+
+def test_poscar_scale_applies_to_cartesian_positions():
+    text = """Si
+  {scale}
+ 1 0 0
+ 0 1 0
+ 0 0 1
+ Si
+ 1
+Cartesian
+ 0.5 0.5 0.5
+"""
+    volume = builder.read_poscar(text.format(scale="-64"))
+    assert geometry.cell_to_cellpar(volume.cell)[0] == pytest.approx((4.0,) * 3)
+    assert volume.frac[0] == pytest.approx([0.5] * 3)
+    three = builder.read_poscar(text.format(scale="4.0 5.0 6.0"))
+    assert geometry.cell_to_cellpar(three.cell)[0] == pytest.approx((4.0, 5.0, 6.0))
+    assert three.frac[0] == pytest.approx([0.5] * 3)
+    commented = builder.read_poscar(text.format(scale="4.0 ! Angstrom"))
+    assert geometry.cell_to_cellpar(commented.cell)[0] == pytest.approx((4.0,) * 3)
+    for bad in ("0.0", "1 -1 1", "x"):
+        with pytest.raises(ValueError):
+            builder.read_poscar(text.format(scale=bad))
+
+
+def test_vacuum_does_not_tear_a_layer_at_the_boundary():
+    cell = geometry.cellpar_to_cell((3.16, 3.16, 12.3), (90, 90, 120))
+    z = 1.56 / 12.3
+    frac = np.array([[1 / 3, 2 / 3, 0.0], [2 / 3, 1 / 3, z], [2 / 3, 1 / 3, 1.0 - z]])
+    out = builder.add_vacuum(cell, frac, ["Mo", "S", "S"], 2, 20.0)
+    heights = (out.frac @ out.cell)[:, 2]
+    assert out.cell[2, 2] == pytest.approx(3.12 + 20.0)
+    assert heights - heights[0] == pytest.approx([0.0, 1.56, -1.56])
+    # A layer that is in one piece already, and a molecule longer than the cell, stay.
+    whole = np.array([[0.0, 0.0, -0.1], [0.0, 0.0, 0.1]])
+    assert builder._cut_at_largest_gap(whole, 2) is whole
+    long = np.array([[0.0, 0.0, z] for z in (0.0, 0.4, 0.8, 1.2)])
+    assert builder._cut_at_largest_gap(long, 2) is long
+
+
+def test_extxyz_columns_follow_the_properties():
+    head = 'Lattice="10 0 0 0 10 0 0 0 10" Properties={}'
+    rows = {
+        "species:S:1:pos:R:3": "O 1 2 3",
+        "id:I:1:species:S:1:pos:R:3": "7 O 1 2 3",
+        "species:S:1:forces:R:3:pos:R:3": "O 9 9 9 1 2 3",
+        "pos:R:3:Z:I:1": "1 2 3 8",
+    }
+    for properties, row in rows.items():
+        found = builder.read_extxyz(f"1\n{head.format(properties)}\n{row}\n")
+        assert found.elements == ["O"]
+        assert found.frac[0] == pytest.approx([0.1, 0.2, 0.3])
+    with pytest.raises(ValueError):
+        builder.read_extxyz(f"1\n{head.format('species:S:1:forces:R:3')}\nO 1 2 3\n")

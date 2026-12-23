@@ -93,3 +93,53 @@ _atom_site_Cartn_z
 def test_read_missing_cell_raises():
     with pytest.raises(ValueError):
         cif_io.read_cif("data_x\n_atom_site_label Fe\n")
+
+
+def _cif(rows, columns=(), tags="", name="x"):
+    head = [f"data_{name}", *(f"_cell_length_{a} 10.0" for a in "abc")]
+    head += [f"_cell_angle_{a} 90.0" for a in ("alpha", "beta", "gamma")]
+    head += [tags, "loop_", "_atom_site_label"]
+    head += ["_atom_site_fract_x", "_atom_site_fract_y", "_atom_site_fract_z", *columns]
+    return "\n".join([*head, *rows]) + "\n"
+
+
+def test_occupancies_and_disorder_are_reported_and_saved():
+    text = _cif(
+        ["Fe1 0 0 0 0.6 . .", "Ni1 0 0 0 0.4 . .", "O1 0.5 0 0 1 A 1", "O2 0.5 0.1 0 . A 2", "C1 0 0.5 0 1.0 . ."],
+        ("_atom_site_occupancy", "_atom_site_disorder_assembly", "_atom_site_disorder_group"),
+    )
+    data = cif_io.read_cif(text)
+    assert "4 site(s)" in data["note"] and "Fe1, Ni1, O1, O2" in data["note"]
+    assert data["atom_data"][0] == {"occupancy": 0.6}
+    assert data["atom_data"][3] == {"disorder_assembly": "A", "disorder_group": "2"}
+    cell = np.eye(3) * 10.0
+    model = EditorModel(data["elements"], data["frac"] @ cell, cell=cell, atom_data=data["atom_data"])
+    again = cif_io.read_cif(cif_io.write_cif(model))
+    assert again["atom_data"] == data["atom_data"]
+    assert cif_io.read_cif(_cif(["C1 0 0 0"]))["note"] == ""
+
+
+def test_left_out_sites_are_reported():
+    data = cif_io.read_cif(_cif(["C1 0 0 0", "H1 ? ? ?", "C2 0.1 0.1 0.1", "O1 0.2 0.2"]))
+    assert data["elements"] == ["C", "C"]
+    assert "H1" in data["note"] and "incomplete" in data["note"]
+
+
+def test_elements_without_type_symbols_follow_the_formula():
+    rows = ["HO1 0 0 0", "CD1 0.1 0 0", "O1 0.2 0 0"]
+    assert cif_io.read_cif(_cif(rows, tags="_chemical_formula_sum 'C2 H6 O'"))["elements"] == ["H", "C", "O"]
+    assert cif_io.read_cif(_cif(rows, tags="_chemical_formula_sum 'Cd Ho O3'"))["elements"] == ["Ho", "Cd", "O"]
+    typed = _cif(["HO1 0 0 0 ?", "X1 0.1 0 0 Cd2+"], ("_atom_site_type_symbol",), "_chemical_formula_sum 'Cd H2'")
+    assert cif_io.read_cif(typed)["elements"] == ["H", "Cd"]
+
+
+def test_deuterium_is_hydrogen_2():
+    data = cif_io.read_cif(_cif(["D1 0 0 0 D"], ("_atom_site_type_symbol",)))
+    assert data["elements"] == ["H"] and data["atom_data"] == [{"isotope": 2}]
+
+
+def test_each_structure_of_a_file_can_be_read():
+    text = _cif(["C1 0 0 0"], name="one") + _cif(["O1 0 0 0", "N1 0.2 0 0"], name="two")
+    assert cif_io.structure_names(text) == ["one", "two"]
+    assert cif_io.read_cif(text, 0)["elements"] == ["C"]
+    assert cif_io.read_cif(text, 1)["name"] == cif_io.read_cif(text)["name"] == "two"

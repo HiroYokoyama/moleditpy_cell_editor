@@ -94,3 +94,40 @@ def test_p21c_element_counts():
     assert tuple(planes[0].normal) == (0, 1, 0)
     assert len(centres) == 1
     assert np.asarray(centres[0].point) == pytest.approx((0.0, 0.0, 0.0))
+
+
+def _of(kind, elements):
+    return [e for e in elements if isinstance(e, kind)]
+
+
+def test_the_cell_shows_every_inversion_centre_axis_and_plane():
+    pytest.importorskip("spglib")
+    centres = _of(elements3d.CentreElement, elements3d.elements_in_cell(2))
+    points = {tuple(np.round(e.point, 6)) for e in centres}
+    assert points == {(x, y, z) for x in (0, 0.5, 1) for y in (0, 0.5, 1) for z in (0, 0.5, 1)}
+
+    p21c = elements3d.elements_in_cell(14)
+    assert sorted(e.offset for e in _of(elements3d.PlaneElement, p21c)) == pytest.approx([0.25, 0.75])
+    axes = _of(elements3d.AxisElement, p21c)
+    assert all(e.screw and tuple(e.direction) == (0, 1, 0) for e in axes)
+    assert {(round(e.point[0], 6), round(e.point[2], 6)) for e in axes} == {
+        (x, z) for x in (0, 0.5, 1) for z in (0.25, 0.75)
+    }
+
+    p4 = {(tuple(np.round(e.point[:2], 6)), e.order, e.screw) for e in elements3d.elements_in_cell(75)}
+    assert p4 == {((x, y), 4, False) for x, y in ((0, 0), (0, 1), (1, 0), (1, 1), (0.5, 0.5))} | {
+        ((x, y), 2, False) for x, y in ((0, 0.5), (0.5, 0), (1, 0.5), (0.5, 1))
+    }
+
+
+def test_centred_group_has_mirrors_and_glides_between_them():
+    pytest.importorskip("spglib")
+    planes = _of(elements3d.PlaneElement, elements3d.elements_in_cell(5 + 3))  # C m
+    assert sorted((round(e.offset, 6), e.glide) for e in planes) == [
+        (0.0, False), (0.25, True), (0.5, False), (0.75, True), (1.0, False)
+    ]
+
+
+def test_plane_through_the_far_corner_is_whole():
+    for normal, offset in (((1, 0, 0), 1.0), ((1, -1, 0), 0.0)):
+        assert len(elements3d.plane_polygon(normal, offset)) == 4

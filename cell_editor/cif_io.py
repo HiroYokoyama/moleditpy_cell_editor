@@ -42,6 +42,7 @@ _ALL_SYMOP_KEYS = _SYMOP_KEYS + _MAGNETIC_OPERATION_KEYS + _MAGNETIC_CENTERING_K
 _HALL_KEYS = ("_space_group_name_hall", "_symmetry_space_group_name_hall")
 _FRACT_KEYS = ("_atom_site.fract_x", "_atom_site.fract_y", "_atom_site.fract_z")
 _CART_KEYS = ("_atom_site.cartn_x", "_atom_site.cartn_y", "_atom_site.cartn_z")
+_INCOMPLETE = "incomplete"  # marks a row that ends before its last column
 
 
 def _tokens(line: str) -> list[str]:
@@ -114,12 +115,36 @@ def _has_sites(headers) -> bool:
     return any(key in headers for key in _FRACT_KEYS + _CART_KEYS)
 
 
-def _parse(text: str):
-    """(tags, loops, name) of the last structure in the file.
+def structure_names(text: str) -> list[str]:
+    """The names of the structures in a CIF, in file order; :func:`read_cif` takes the index."""
+    return [name or f"structure {index + 1}" for index, (_t, _l, name) in enumerate(_structures(_blocks(text)))]
+
+
+def _structures(blocks) -> list:
+    return [block for block in blocks if any(_has_sites(headers) for headers, _rows in block[1])]
+
+
+def _parse(text: str, index: int = -1):
+    """(tags, loops, name) of one structure in the file, the last one by default.
 
     Data blocks without sites are read along with it; the tags and loops of
     another structure are not, so its symmetry cannot be mixed in.
     """
+    blocks = _blocks(text)
+    structures = _structures(blocks)
+    if not structures:
+        return blocks[-1]
+    own_tags, own_loops, name = structures[index]
+    others = [block for block in blocks if block not in structures]
+    tags: dict[str, str] = {}
+    for block_tags, _loops, _name in others:
+        tags.update(block_tags)
+    tags.update(own_tags)
+    return tags, own_loops + [loop for block in others for loop in block[1]], name
+
+
+def _blocks(text: str) -> list:
+    """(tags, loops, name) of every data block."""
     lines = _logical_lines(text)
     tags: dict[str, str] = {}
     loops: list[tuple[list[str], list[dict[str, str]]]] = []
@@ -154,6 +179,9 @@ def _parse(text: str):
                 width = len(headers)
                 for start in range(0, len(values) - width + 1, width):
                     rows.append(dict(zip(headers, values[start : start + width])))
+                rest = len(values) % width
+                if rest and _has_sites(headers):  # a cut last line
+                    rows.append({**dict(zip(headers, values[-rest:])), _INCOMPLETE: ""})
             loops.append((headers, rows))
             continue
         if line.startswith("_"):
@@ -164,16 +192,7 @@ def _parse(text: str):
                 tags[parts[0].lower()] = lines[index + 1]
                 index += 1
         index += 1
-    structures = [block for block in blocks if any(_has_sites(h) for h, _rows in block[1])]
-    if not structures:
-        return tags, loops, name
-    own_tags, own_loops, name = structures[-1]
-    others = [block for block in blocks if block not in structures]
-    tags = {}
-    for block_tags, _loops, _name in others:
-        tags.update(block_tags)
-    tags.update(own_tags)
-    return tags, own_loops + [loop for block in others for loop in block[1]], name
+    return blocks
 
 
 def _number(raw: str) -> float:
@@ -183,7 +202,18 @@ def _number(raw: str) -> float:
     return float(text)
 
 
-def _element_from_label(raw: str) -> str:
+def _formula_elements(tags) -> set[str]:
+    """The elements ``_chemical_formula_sum`` names, or an empty set."""
+    text = _tag(tags, ("_chemical_formula_sum", "_chemical_formula.sum"))
+    return set(re.findall(r"[A-Z][a-z]?", text))
+
+
+def _element_from_label(raw: str, known=frozenset()) -> str:
+    """The element a label or type symbol starts with.
+
+    Two letters win over one (Ho, not H, for HO1) unless only the one-letter
+    element is among the *known* ones of the formula.
+    """
     text = str(raw).strip()
     letters = ""
     for char in text:
@@ -193,11 +223,12 @@ def _element_from_label(raw: str) -> str:
             break
     if len(letters) >= 2:
         candidate = geometry.normalize_symbol(letters[:2])
-        if geometry.is_valid_element(candidate):
+        single = geometry.normalize_symbol(letters[:1])
+        if geometry.is_valid_element(candidate) and (candidate in known or single not in known):
             return candidate
     if letters:
         candidate = geometry.normalize_symbol(letters[:1])
-        if geometry.is_valid_element(candidate):
+        if candidate == "D" or geometry.is_valid_element(candidate):
             return candidate
     return "X"
 
@@ -339,8 +370,45 @@ def _space_group(tags, loops, lengths, angles):
     return 1, None, None, note
 
 
-def read_cif(text: str) -> dict:
-    tags, loops, name = _parse(text)
+def _site_data(row, element: str) -> dict:
+    """What the row says about the atom besides element and place (EditorModel.atom_data)."""
+    data: dict = {"isotope": 2} if element == "D" else {}
+    try:
+        occupancy = _number(row.get("_atom_site.occupancy", "1"))
+        if abs(occupancy - 1.0) > 1e-6:
+            data["occupancy"] = occupancy
+    except ValueError:  # "?" and "." stand for full occupancy
+        pass
+    for key in ("disorder_assembly", "disorder_group"):
+        value = str(row.get(f"_atom_site.{key}", ".")).strip()
+        if value not in ("", ".", "?"):
+            data[key] = value
+    return data
+
+
+def _names(labels, limit: int = 6) -> str:
+    shown = ", ".join(labels[:limit])
+    return f"{shown}, ..." if len(labels) > limit else shown
+
+
+def _site_notes(left_out, incomplete: bool, partial) -> list[str]:
+    notes = []
+    if left_out:
+        notes.append(f"{len(left_out)} atom site(s) without readable coordinates were left out: {_names(left_out)}.")
+    if incomplete:
+        notes.append("The atom list ends in an incomplete line, which was left out; the file may be cut off.")
+    if partial:
+        notes.append(
+            f"{len(partial)} site(s) are partly occupied or disordered ({_names(partial)}). All of them were "
+            "loaded, also those that exclude each other; delete the ones you do not want before a calculation. "
+            "Only Save CIF writes the occupancies."
+        )
+    return notes
+
+
+def read_cif(text: str, index: int = -1) -> dict:
+    """The structure *index* (see :func:`structure_names`; default the last) of a CIF."""
+    tags, loops, name = _parse(text, index)
     try:
         lengths = tuple(_number(tags[f"_cell_length_{axis}"]) for axis in "abc")
         angles = tuple(_number(tags[f"_cell_angle_{name_}"]) for name_ in ("alpha", "beta", "gamma"))
@@ -357,10 +425,21 @@ def read_cif(text: str) -> dict:
 
     elements: list[str] = []
     frac: list[np.ndarray] = []
+    atom_data: list[dict] = []
+    left_out: list[str] = []
+    partial: list[str] = []
+    incomplete = False
+    known = _formula_elements(tags)
     for row in atom_rows:
+        if _INCOMPLETE in row:
+            incomplete = True
+            continue
         label = row.get("_atom_site.label") or row.get("_atom_site.id") or ""
-        symbol = row.get("_atom_site.type_symbol") or label
-        elements.append(_element_from_label(symbol))
+        symbol = row.get("_atom_site.type_symbol", "")
+        if symbol in ("", "?", "."):
+            element = _element_from_label(label, known)
+        else:
+            element = _element_from_label(symbol)
         try:
             if all(key in row for key in _FRACT_KEYS):
                 site = np.array([_number(row[key]) for key in _FRACT_KEYS])
@@ -368,11 +447,17 @@ def read_cif(text: str) -> dict:
                 cart = np.array([_number(row[key]) for key in _CART_KEYS])
                 site = geometry.cartesian_to_fractional(cart, cell)
             else:
-                elements.pop()
-                continue
+                raise ValueError("no coordinates")
+            if not np.isfinite(site).all():
+                raise ValueError("not a position")
         except ValueError:
-            elements.pop()
+            left_out.append(label or symbol)
             continue
+        data = _site_data(row, element)
+        if "occupancy" in data or "disorder_group" in data:
+            partial.append(label or symbol)
+        elements.append("H" if element == "D" else element)
+        atom_data.append(data)
         frac.append(site)
     if not frac:
         raise ValueError("CIF does not contain readable atom positions.")
@@ -382,7 +467,9 @@ def read_cif(text: str) -> dict:
     if operations is not None:
         full = symmetry.expand(positions, elements, operations, cell=cell)
         positions, elements = full.frac, full.elements
+        atom_data = [dict(atom_data[source]) for source in full.source]
 
+    note = " ".join([note] * bool(note) + _site_notes(left_out, incomplete, partial))
     return {
         "elements": elements,
         "frac": positions,
@@ -392,6 +479,7 @@ def read_cif(text: str) -> dict:
         "hall_number": hall,
         "note": note,
         "name": name or "structure",
+        "atom_data": atom_data,
     }
 
 
@@ -421,15 +509,19 @@ def write_cif(model, name: Optional[str] = None) -> str:
         "_atom_site_fract_z",
         "_atom_site_occupancy",
     ]
+    disorder = any("disorder_group" in data for data in model.atom_data)
+    if disorder:
+        lines += ["_atom_site_disorder_assembly", "_atom_site_disorder_group"]
     counters: dict[str, int] = {}
     # The atoms of the asymmetric unit as generated: a rounded special position
     # is written exactly, so that other programs do not multiply it.
     display = model.generated()
     wrapped = geometry.wrap_fractional(display.frac[display.op_index == 0])
-    for element, site in zip(model.elements, wrapped):
+    for element, site, data in zip(model.elements, wrapped, model.atom_data):
         counters[element] = counters.get(element, 0) + 1
         lines.append(
             f"  {element}{counters[element]:<5} {element:<3} "
-            f"{site[0]:.8f} {site[1]:.8f} {site[2]:.8f} 1.0000"
+            f"{site[0]:.8f} {site[1]:.8f} {site[2]:.8f} {data.get('occupancy', 1.0):.4f}"
+            + (f" {data.get('disorder_assembly', '.')} {data.get('disorder_group', '.')}" if disorder else "")
         )
     return "\n".join(lines) + "\n"

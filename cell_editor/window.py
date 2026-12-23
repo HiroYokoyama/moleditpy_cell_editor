@@ -53,7 +53,7 @@ from .render import HostScene
 
 _PICK_PIXEL_THRESHOLD = 24.0
 _CLICK_PIXEL_THRESHOLD = 4.0
-_APPLY_SUPERCELL_ATOM_LIMIT = 10000
+_SUPERCELL_ATOM_LIMIT = 10000
 
 
 class _PlotterEventFilter(QObject):
@@ -108,6 +108,8 @@ class CellEditorPanel(QWidget):
         self._selection_au: list[int] = []
         self._op_highlight: int | None = None
         self._current_display = None
+        self._supercell_drawn = False
+        self._drawn_elements: list | None = None
         self._edit_selected_idx: int | None = None
         self._drag_session: DragSession | None = None
         self._drag_plane_point: np.ndarray | None = None
@@ -268,11 +270,17 @@ class CellEditorPanel(QWidget):
         for name in ("alpha", "beta", "gamma"):
             self.param_inputs[name].valueChanged.connect(lambda _v, n=name: self._on_angle_changed(n))
         self.apply_cell_button = self._button(
-            "Apply", self.apply_cell_parameters, "Set the cell; atoms keep their Cartesian positions."
+            "Apply", self.apply_cell_parameters, "Set the cell; atoms keep their Cartesian positions unless they move with the cell."
         )
         self.optimize_button = self._button(
             "Auto-fit", self.optimize_cell_size, "Shrink or grow the cell to the smallest size containing the atoms."
         )
+        self.keep_fractional_checkbox = QCheckBox("Move atoms with the cell")
+        self.keep_fractional_checkbox.setToolTip(
+            "Keep the fractional coordinates when Apply or a space group changes the cell,\n"
+            "as for a lattice scan. Off: the atoms keep their Cartesian positions."
+        )
+        cell.addWidget(self.keep_fractional_checkbox)
         self._button_grid(cell, [self.apply_cell_button, self.optimize_button])
         self.summary_label = QLabel("")
         self.summary_label.setWordWrap(True)
@@ -584,7 +592,11 @@ class CellEditorPanel(QWidget):
     # ======================================================================
 
     def set_model(self, model: EditorModel, source_mol=None) -> None:
+        self._close_dialogs()
+        if source_mol is not None:
+            host.take_atom_data(model, source_mol)
         self.model = model
+        self._drawn_elements = None
         self._source_mol = source_mol
         self._remember_host(source_mol)
         self.picking_callback = None
@@ -695,6 +707,13 @@ class CellEditorPanel(QWidget):
         # structure; the next molecule is copied from the one that has it. A
         # display copy without the bonds is no source.
         mol, source = self.scene.current_molecule(), self._source_mol
+        seen = self._host_seen
+        if mol is not None and seen is not None:
+            data = host.atom_data_of(mol)
+            if data != seen.atom_data:
+                if not self._supercell_drawn:
+                    host.take_atom_data(self.model, mol, seen.atom_data)
+                self._host_seen = seen._replace(atom_data=data)
         if None not in (mol, source, self._host_seen) and mol.GetNumBonds() == source.GetNumBonds():
             self._source_mol = mol
         return False
@@ -709,7 +728,7 @@ class CellEditorPanel(QWidget):
                 host.structure_of(mol).symbols == seen.symbols
             )
             if moved:  # the same atoms, but the cell record got lost on the way
-                mol.SetProp(host.CELL_PROPERTY, host.cell_property_value(seen.cell))
+                mol.SetProp(host.CELL_PROPERTY, host.cell_property_value(seen.cell, model.pbc))
             loaded = host.model_from_mol(mol)
             if not loaded.bonds and not self._bonds_shown():
                 # MoleditPy holds the display copy without bonds.
@@ -721,7 +740,7 @@ class CellEditorPanel(QWidget):
                 loaded.name = model.name
             found = loaded.snapshot()
         elif host.cell_from_property(mol) is None:
-            mol.SetProp(host.CELL_PROPERTY, host.cell_property_value(found["cell"]))
+            mol.SetProp(host.CELL_PROPERTY, host.cell_property_value(found["cell"], found["pbc"]))
         model.push_undo()
         model.restore(found)
         if self._bonds_shown():
@@ -729,18 +748,54 @@ class CellEditorPanel(QWidget):
         with QSignalBlocker(self.supercell_checkbox):
             self.supercell_checkbox.setChecked(False)
         self.apply_supercell_button.setEnabled(False)
-        for dialog in (self._fit_dialog, self._delete_dialog, self._group_pick_dialog, self._group_op_dialog):
-            if dialog is not None:
-                dialog.close()  # its atom numbers belong to the old structure
         self._remember_host(mol)
         # With a cell the molecule in MoleditPy is already what the editor
         # shows; without one it is centred in a new cell and handed back.
-        self._after_restore(push=host.cell_from_property(mol) is None)
+        unmoved = host.cell_from_property(mol) is not None and np.allclose(
+            model.generated().cart, host.structure_of(mol).positions, atol=host.POSITION_TOLERANCE
+        )
+        self._after_restore(push=not unmoved)
         group = "" if model.space_group != 1 else ", in P 1"
         self.info_label.setText(
             f"The molecule was changed in MoleditPy; the editor has loaded it{group}. "
             "Undo brings back the editor's structure."
         )
+
+    def _close_dialogs(self) -> None:
+        """Close the dialogs that hold atom numbers of a structure that is gone."""
+        for dialog in (self._fit_dialog, self._delete_dialog, self._group_pick_dialog, self._group_op_dialog):
+            if dialog is not None and dialog.isVisible():
+                dialog.close()
+        if self.control_tabs.currentIndex() == self._EDIT_TAB_INDEX:
+            self.picking_callback = self._on_edit_atom_picked  # a closing dialog turns picking off
+
+    def _finish_edit(self) -> bool:
+        """Show a change of the model and mark the project as modified.
+
+        False when a molecule changed in MoleditPy took the model's place.
+        """
+        replaced = self._sync_from_host()
+        self._sync_undo_buttons()
+        if not replaced:
+            self.redraw()
+        self._mark_modified()
+        return not replaced
+
+    def _mark_modified(self) -> None:
+        if self.context is not None:
+            try:
+                self.context.mark_project_modified()
+            except Exception:
+                pass
+
+    def display_copy(self) -> dict:
+        """How MoleditPy's molecule differs from the structure, for the project file."""
+        if not self._active:
+            return {}
+        copy: dict = {} if self._bonds_shown() else {"bonds_hidden": True}
+        if self._supercell_drawn:
+            copy["shown_supercell"] = list(self._repeats())
+        return copy
 
     def _minimize_host_2d_editor(self) -> None:
         if self.context is None:
@@ -781,6 +836,7 @@ class CellEditorPanel(QWidget):
 
     def forget_structure(self) -> None:
         """Drop the structure (MoleditPy started a new document)."""
+        self._close_dialogs()
         self.model = None
         self._source_mol = None
         self._host_seen = None
@@ -851,19 +907,28 @@ class CellEditorPanel(QWidget):
             return
         if push and self._sync_from_host():
             return  # never write over a molecule changed in MoleditPy
-        if self._supercell_active():
-            elements, cart, _bonds = self.model.supercell(self._repeats())
+        if self._drawn_elements is not None and len(self._drawn_elements) != len(self.model):
+            self._close_dialogs()
+        self._drawn_elements = list(self.model.elements)
+        display, tiled = self.model.generated(), None
+        count = len(display.elements) * int(np.prod(self._repeats()))
+        self._supercell_drawn = self._supercell_active() and count <= _SUPERCELL_ATOM_LIMIT
+        if self._supercell_drawn:
+            tiled = self.model.supercell(self._repeats())
+            elements, cart, _bonds = tiled
             self._current_display = None
         else:
-            display = self.model.generated()
             self._current_display = display
             elements, cart = display.elements, display.cart
-        self.scene.set_labels_enabled(
-            self.show_atom_indices and not self._supercell_active()
-        )
+        if self._supercell_active() and not self._supercell_drawn:
+            self.info_label.setText(
+                f"The supercell would have {count} atoms, over the {_SUPERCELL_ATOM_LIMIT} atom "
+                "limit; the unit cell is shown."
+            )
+        self.scene.set_labels_enabled(self.show_atom_indices and not self._supercell_drawn)
         if self._active and push:
-            if self._supercell_active():
-                mol = host.mol_from_supercell(self.model, self._repeats())
+            if self._supercell_drawn:
+                mol = host.mol_from_supercell(self.model, self._repeats(), tiled)
             else:
                 mol = host.mol_from_model(self.model, source_mol=self._source_mol)
             self._source_mol = mol
@@ -940,10 +1005,10 @@ class CellEditorPanel(QWidget):
     def _refresh_elements(self) -> None:
         if self.model is None or not hasattr(self, "scene"):
             return
-        if not self.elements_master.isChecked() or self._supercell_active():
+        if not self.elements_master.isChecked() or self._supercell_drawn:
             self.scene.clear_symmetry_elements()
             return
-        elements = elements3d.elements_for_group(self.model.space_group, self.model.hall_number)
+        elements = elements3d.elements_in_cell(self.model.space_group, self.model.hall_number)
         filtered = []
         for element in elements:
             if isinstance(element, elements3d.PlaneElement) and self.elements_planes.isChecked():
@@ -990,13 +1055,12 @@ class CellEditorPanel(QWidget):
         number = self.group_combo.itemData(row)
         if number is None or int(number) == self.model.space_group:
             return
-        self.model.push_undo()
-        self.model.set_space_group(int(number))
+        with self.model.edit():
+            self.model.set_space_group(int(number), self._keeps_fractional())
         self._selection_au = []
         self._sync_cell_spinboxes()
         self._build_ops_list()
-        self._sync_undo_buttons()
-        self.redraw()
+        self._finish_edit()
 
     def _on_op_selected(self, row: int) -> None:
         self._op_highlight = row if row >= 0 else None
@@ -1088,24 +1152,39 @@ class CellEditorPanel(QWidget):
         if self.model is None:
             return
         try:
-            self.model.push_undo()
             lengths, angles = self._spinbox_params()
-            self.model.set_cell_parameters(lengths, angles)
+            count = len(self.model.generated().elements)
+            with self.model.edit():
+                self.model.set_cell_parameters(lengths, angles, self._keeps_fractional())
             self._sync_cell_spinboxes()
-            self._sync_undo_buttons()
-            self.redraw()
+            if self._finish_edit():
+                self._warn_of_changed_count(count)
         except Exception as exc:
             QMessageBox.critical(self, "Cell Error", f"Invalid cell parameters:\n{exc}")
+
+    def _keeps_fractional(self) -> bool:
+        return self.keep_fractional_checkbox.isChecked()
+
+    def _warn_of_changed_count(self, before: int) -> None:
+        """Say when atoms left a special position because the cell changed under them."""
+        after = len(self.model.generated().elements)
+        if after != before:
+            self.info_label.setText(
+                f"The full cell now holds {after} atoms instead of {before}: the atoms kept their "
+                "Cartesian positions and moved on or off special positions. To strain a crystal, "
+                "use Undo and tick \"Move atoms with the cell\" before Apply."
+            )
 
     def optimize_cell_size(self) -> None:
         if self.model is None or len(self.model) == 0:
             return
         try:
-            self.model.push_undo()
-            params = self.model.autofit()
+            count = len(self.model.generated().elements)
+            with self.model.edit():
+                params = self.model.autofit()
             self._set_spinbox_values(params)
-            self._sync_undo_buttons()
-            self.redraw(force_reset=True)
+            if self._finish_edit():
+                self._warn_of_changed_count(count)
         except Exception as exc:
             QMessageBox.critical(self, "Error", f"Auto-fit cell failed:\n{exc}")
 
@@ -1141,8 +1220,21 @@ class CellEditorPanel(QWidget):
                 model = EditorModel(name=os.path.splitext(os.path.basename(file_name))[0])
                 model.replace(structure)
                 self.set_model(model)
+                if "reversed" in structure.note:
+                    self.info_label.setText(f"Loaded {structure.note}.")
                 return
-            data = cif_io.read_cif(text)
+            names = cif_io.structure_names(text)
+            chosen = len(names) - 1
+            if len(names) > 1:
+                entries = [f"{index + 1}: {name}" for index, name in enumerate(names)]
+                entry, ok = QInputDialog.getItem(
+                    self, "Open Structure File",
+                    f"The file holds {len(names)} structures. Load:", entries, chosen, False,
+                )
+                if not ok:
+                    return
+                chosen = entries.index(entry)
+            data = cif_io.read_cif(text, chosen)
             cell = geometry.cellpar_to_cell(data["lengths"], data["angles"])
             positions = geometry.fractional_to_cartesian(data["frac"], cell)
             model = EditorModel(
@@ -1152,7 +1244,9 @@ class CellEditorPanel(QWidget):
                 space_group=data["space_group"],
                 name=data["name"],
                 hall_number=data["hall_number"],
+                atom_data=data["atom_data"],
             )
+            model.detect_bonds()
             self.set_model(model)
             self.info_label.setText(data["note"])
         except Exception as exc:
@@ -1202,12 +1296,16 @@ class CellEditorPanel(QWidget):
         except Exception as exc:
             QMessageBox.critical(self, "Error", f"Failed to export:\n{exc}")
             return
-        self.info_label.setText(f"Exported {len(elements)} atoms to {os.path.basename(file_name)}.")
+        text = f"Exported {len(elements)} atoms to {os.path.basename(file_name)}."
+        partial = sum("occupancy" in data for data in self.model.atom_data)
+        if partial:
+            text += f" {partial} partly occupied site(s) were written as full atoms."
+        self.info_label.setText(text)
 
     def export_text(self, ext: str, frac, elements) -> str:
         cell = self.model.cell
         if ext == ".xyz":
-            return builder.write_extxyz(cell, frac, elements, self.model.name)
+            return builder.write_extxyz(cell, frac, elements, self.model.name, self.model.pbc)
         if ext == ".in":
             return builder.write_qe(cell, frac, elements)
         return builder.write_poscar(cell, frac, elements, self.model.name)
@@ -1223,7 +1321,7 @@ class CellEditorPanel(QWidget):
             QMessageBox.warning(self, "Cell Editor", str(exc))
             return False
         self.model.push_undo()
-        self.model.replace(structure)
+        kept = self.model.replace(structure)
         self._source_mol = None
         self._after_restore()
         self._notify_host_changed()
@@ -1233,6 +1331,7 @@ class CellEditorPanel(QWidget):
         self.info_label.setText(
             f"{verb} {structure.note}: {len(self.model)} atoms in the asymmetric unit, "
             f"{full} in the cell, {group}."
+            + ("" if kept else " Charges, isotopes and occupancies of the atoms were not kept.")
         )
         return True
 
@@ -1273,12 +1372,15 @@ class CellEditorPanel(QWidget):
     def undo(self) -> None:
         if self.model is not None and self.model.undo():
             self._after_restore()
+            self._mark_modified()
 
     def redo(self) -> None:
         if self.model is not None and self.model.redo():
             self._after_restore()
+            self._mark_modified()
 
     def _after_restore(self, push: bool = True) -> None:
+        self._close_dialogs()
         self._selection_au = []
         self._edit_selected_idx = None
         self._sync_cell_spinboxes()
@@ -1311,10 +1413,10 @@ class CellEditorPanel(QWidget):
             len(self.model.generated().elements)
             * repeats[0] * repeats[1] * repeats[2]
         )
-        if count > _APPLY_SUPERCELL_ATOM_LIMIT:
+        if count > _SUPERCELL_ATOM_LIMIT:
             self.info_label.setText(
                 f"Supercell would have {count} atoms, over the "
-                f"{_APPLY_SUPERCELL_ATOM_LIMIT} atom limit; not applied."
+                f"{_SUPERCELL_ATOM_LIMIT} atom limit; not applied."
             )
             return
         self.model.push_undo()
@@ -1423,7 +1525,7 @@ class CellEditorPanel(QWidget):
         start = self._plane_intersection(x, y)
         if start is None:
             return False
-        self._drag_session = DragSession(self.model, indices)
+        self._drag_session = DragSession(self.model, indices, int(self._current_display.op_index[gen]))
         self._drag_start = start
         self._drag_press_xy = (x, y)
         self._drag_atom = gen
@@ -1547,10 +1649,9 @@ class CellEditorPanel(QWidget):
         if self.model is None:
             return
         try:
-            self.model.push_undo()
-            self.model.shift_into_cell()
-            self._sync_undo_buttons()
-            self.redraw()
+            with self.model.edit():
+                self.model.shift_into_cell()
+            self._finish_edit()
         except Exception as exc:
             QMessageBox.critical(self, "Error", f"Failed to shift into cell:\n{exc}")
 
@@ -1558,10 +1659,9 @@ class CellEditorPanel(QWidget):
         if self.model is None:
             return
         try:
-            self.model.push_undo()
-            self.model.wrap()
-            self._sync_undo_buttons()
-            self.redraw()
+            with self.model.edit():
+                self.model.wrap()
+            self._finish_edit()
         except Exception as exc:
             QMessageBox.critical(self, "Error", f"Failed to wrap atoms:\n{exc}")
 
@@ -1569,10 +1669,9 @@ class CellEditorPanel(QWidget):
         if self.model is None:
             return
         try:
-            self.model.push_undo()
-            self.model.complete_molecule()
-            self._sync_undo_buttons()
-            self.redraw()
+            with self.model.edit():
+                self.model.complete_molecule()
+            self._finish_edit()
         except Exception as exc:
             QMessageBox.critical(self, "Error", f"Failed to complete molecule:\n{exc}")
 
@@ -1627,13 +1726,12 @@ class CellEditorPanel(QWidget):
         else:
             return
         try:
-            self.model.push_undo()
-            angle = self.model.apply_rotation_candidate(candidate)
-            self._sync_undo_buttons()
-            self.redraw()
+            with self.model.edit():
+                angle = self.model.apply_rotation_candidate(candidate)
+            self._finish_edit()
             QMessageBox.information(
                 self, "Success",
-                f"Rotated by {angle:.1f} degrees around {candidate['name']}.",
+                f"Rotated by {np.degrees(angle):.1f} degrees around {candidate['name']}.",
             )
         except Exception as exc:
             QMessageBox.critical(self, "Error", f"Failed to rotate into cell:\n{exc}")
@@ -1642,7 +1740,7 @@ class CellEditorPanel(QWidget):
         if self.model is None or len(self.model) == 0:
             return
         self._fit_dialog = FitDialog(
-            self.model, self.redraw, self._mark, lambda: None,
+            self.model, self._finish_edit, self._mark, lambda: None,
             self._disable_picking, self._push_undo, self._set_spinbox_values,
             parent=self,
         )
@@ -1653,7 +1751,7 @@ class CellEditorPanel(QWidget):
         if self.model is None or len(self.model) == 0:
             return
         self._delete_dialog = DeleteDialog(
-            self.model, self.redraw, self._mark, lambda: None,
+            self.model, self._finish_edit, self._mark, lambda: None,
             self._disable_picking, self._push_undo, parent=self,
         )
         self.picking_callback = self._delete_dialog.picking_callback
@@ -1663,7 +1761,7 @@ class CellEditorPanel(QWidget):
         if self.model is None or len(self.model) == 0:
             return
         self._group_pick_dialog = GroupPickingDialog(
-            self.model, self.redraw, self._mark, lambda: None,
+            self.model, self._finish_edit, self._mark, lambda: None,
             self._disable_picking, self._open_group_op_dialog, parent=self,
         )
         self.picking_callback = self._group_pick_dialog.picking_callback
@@ -1671,7 +1769,7 @@ class CellEditorPanel(QWidget):
 
     def _open_group_op_dialog(self, indices) -> None:
         self._group_op_dialog = GroupOperationDialog(
-            self.model, indices, self.redraw, self._push_undo, parent=self
+            self.model, indices, self._finish_edit, self._push_undo, parent=self
         )
         self._group_op_dialog.show()
 
@@ -1771,10 +1869,9 @@ class CellEditorPanel(QWidget):
             return
         try:
             element, cart = self._table_atom_data(row)
-            self.model.push_undo()
-            self.model.set_atom(row, element, cart)
-            self._sync_undo_buttons()
-            self.redraw()
+            with self.model.edit():
+                self.model.set_atom(row, element, cart)
+            self._finish_edit()
         except Exception as exc:
             QMessageBox.warning(self, "Input Error", str(exc))
 
@@ -1783,11 +1880,10 @@ class CellEditorPanel(QWidget):
             return
         try:
             updates = [self._table_atom_data(row) for row in range(self._atom_table.rowCount())]
-            self.model.push_undo()
-            for row, (element, cart) in enumerate(updates):
-                self.model.set_atom(row, element, cart)
-            self._sync_undo_buttons()
-            self.redraw()
+            with self.model.edit():
+                for row, (element, cart) in enumerate(updates):
+                    self.model.set_atom(row, element, cart)
+            self._finish_edit()
         except Exception as exc:
             QMessageBox.warning(self, "Input Error", str(exc))
 
@@ -1797,8 +1893,7 @@ class CellEditorPanel(QWidget):
         self.model.push_undo()
         centre = self.model.cell.sum(axis=0) / 2.0
         index = self.model.add_atom("H", centre)
-        self._sync_undo_buttons()
-        self.redraw()
+        self._finish_edit()
         self._refresh_atom_table()
         self._atom_table.selectRow(index)
 
@@ -1810,8 +1905,7 @@ class CellEditorPanel(QWidget):
         self.model.remove_atoms([index])
         self._edit_selected_idx = None
         self._mark([])
-        self._sync_undo_buttons()
-        self.redraw()
+        self._finish_edit()
 
     def _set_bond(self) -> None:
         if self.model is None:
@@ -1820,10 +1914,9 @@ class CellEditorPanel(QWidget):
             i1 = self._bond_idx1.value()
             i2 = self._bond_idx2.value()
             order = self._bond_order_combo.currentIndex()
-            self.model.push_undo()
-            self.model.set_bond(i1, i2, order)
-            self._sync_undo_buttons()
-            self.redraw()
+            with self.model.edit():
+                self.model.set_bond(i1, i2, order)
+            self._finish_edit()
         except Exception as exc:
             QMessageBox.warning(self, "Input Error", str(exc))
 
@@ -1839,8 +1932,7 @@ class CellEditorPanel(QWidget):
             return
         self.model.push_undo()
         self.model.detect_bonds()
-        self._sync_undo_buttons()
-        self.redraw()
+        self._finish_edit()
 
     # ======================================================================
     # Whole-structure transforms
@@ -1865,10 +1957,9 @@ class CellEditorPanel(QWidget):
                 shift = np.array(values)
             else:
                 shift = np.array(values) @ self.model.cell
-            self.model.push_undo()
-            self.model.translate(None, shift)
-            self._sync_undo_buttons()
-            self.redraw()
+            with self.model.edit():
+                self.model.translate(None, shift)
+            self._finish_edit()
         except Exception as exc:
             QMessageBox.critical(self, "Error", f"Translation failed:\n{exc}")
 
@@ -1952,11 +2043,10 @@ class CellEditorPanel(QWidget):
                     matrices.append(
                         (geometry.rotation_matrix(vec, np.radians(sb.value())), centre)
                     )
-            self.model.push_undo()
-            for matrix, centre in matrices:
-                self.model.rotate(None, matrix, centre)
-            self._sync_undo_buttons()
-            self.redraw()
+            with self.model.edit():
+                for matrix, centre in matrices:
+                    self.model.rotate(None, matrix, centre)
+            self._finish_edit()
         except Exception as exc:
             QMessageBox.critical(self, "Error", f"Rotation failed:\n{exc}")
 

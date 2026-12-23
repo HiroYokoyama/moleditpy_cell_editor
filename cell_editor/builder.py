@@ -29,6 +29,8 @@ class Structure(NamedTuple):
     cell: np.ndarray  # rows, Angstrom
     space_group: int
     note: str = ""
+    #: For every atom the atom of the full cell it was made from, where known.
+    source: Optional[Sequence[int]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -296,15 +298,23 @@ def niggli_cell(cell, frac, elements) -> Structure:
         raise ValueError("spglib could not reduce this cell.")
     cart = geometry.fractional_to_cartesian(frac, cell)
     new_frac = geometry.wrap_fractional(geometry.cartesian_to_fractional(cart, reduced))
-    return _p1(reduced, new_frac, list(elements), "Niggli-reduced cell")
+    return _p1(reduced, new_frac, list(elements), "Niggli-reduced cell", range(len(elements)))
 
 
-def _p1(lattice, frac, elements, note) -> Structure:
-    """A P 1 structure in the editor's orientation (a along x, b in the xy plane)."""
+def _p1(lattice, frac, elements, note, source=None) -> Structure:
+    """A P 1 structure in the editor's orientation (a along x, b in the xy plane).
+
+    That orientation is right-handed.  The vectors of a left-handed cell are
+    reversed with the coordinates; keeping the coordinates would give the
+    mirror image of the structure.
+    """
     lengths, angles = geometry.cell_to_cellpar(lattice)
     cell = geometry.cellpar_to_cell(lengths, angles)
     frac = np.asarray(frac, dtype=float).reshape(-1, 3)
-    return Structure(list(elements), frac, cell, 1, note)
+    if np.linalg.det(np.asarray(lattice, dtype=float)) < 0:
+        frac = 1.0 - frac
+        note += ", cell vectors reversed (they were left-handed)"
+    return Structure(list(elements), frac, cell, 1, note, source)
 
 
 # ---------------------------------------------------------------------------
@@ -335,7 +345,7 @@ def matrix_supercell(cell, frac, elements, matrix) -> Structure:
     )
     low = np.floor(corners.min(axis=0)).astype(int)
     high = np.ceil(corners.max(axis=0)).astype(int)
-    out_elements, out_frac = [], []
+    out_elements, out_frac, source = [], [], []
     for i in range(low[0], high[0] + 1):
         for j in range(low[1], high[1] + 1):
             for k in range(low[2], high[2] + 1):
@@ -345,6 +355,7 @@ def matrix_supercell(cell, frac, elements, matrix) -> Structure:
                 inside = np.all(np.floor(shifted + tol) == 0, axis=1)
                 for index in np.nonzero(inside)[0]:
                     out_elements.append(elements[index])
+                    source.append(int(index))
                     out_frac.append(np.clip(shifted[index], 0.0, None))
     expected = len(elements) * abs(det)
     if len(out_elements) != expected:
@@ -357,6 +368,7 @@ def matrix_supercell(cell, frac, elements, matrix) -> Structure:
         out_frac,
         out_elements,
         f"supercell (det {det})",
+        source,
     )
 
 
@@ -414,7 +426,10 @@ def slab(cell, frac, elements, hkl, layers: int, vacuum: float) -> Structure:
     cell = np.asarray(cell, dtype=float)
     frac = np.asarray(frac, dtype=float).reshape(-1, 3)
     label = tuple(int(v) for v in hkl)
+    count = len(elements)
     cell, frac, elements, hkl = _primitive_for_slab(cell, frac, list(elements), label)
+    # The primitive cell comes back from spglib with its own atoms.
+    source = np.tile(np.arange(count), int(layers)) if len(elements) == count else None
     basis = surface_basis(cell, hkl)
     scaled = np.linalg.solve(basis.T.astype(float), frac.T).T
     scaled -= np.floor(scaled + 1e-10)
@@ -442,7 +457,7 @@ def slab(cell, frac, elements, hkl, layers: int, vacuum: float) -> Structure:
     slab_frac = geometry.cartesian_to_fractional(cart + shift, slab_cell)
     slab_frac[:, :2] %= 1.0
     h, k, l = label
-    return _p1(slab_cell, slab_frac, out_elements, f"({h}{k}{l}) slab, {layers} layers")
+    return _p1(slab_cell, slab_frac, out_elements, f"({h}{k}{l}) slab, {layers} layers", source)
 
 
 def _primitive_for_slab(cell, frac, elements, hkl):
@@ -490,10 +505,11 @@ def add_vacuum(
     """Lengthen cell vector *axis* so *vacuum* A separate the atoms from their images.
 
     The gap is measured perpendicular to the other two vectors; Cartesian
-    positions are kept, or centred along the axis when *centre*.
+    positions are kept, or centred along the axis when *centre*.  A layer that
+    crosses the cell boundary is put together first.
     """
     cell = np.asarray(cell, dtype=float).copy()
-    frac = np.asarray(frac, dtype=float).reshape(-1, 3)
+    frac = _cut_at_largest_gap(np.asarray(frac, dtype=float).reshape(-1, 3), axis)
     cart = geometry.fractional_to_cartesian(frac, cell)
     j, k = [i for i in range(3) if i != axis]
     normal = np.cross(cell[j], cell[k])
@@ -513,7 +529,28 @@ def add_vacuum(
             (height / 2.0 - mid) / float(np.dot(direction, normal))
         )
     out = geometry.cartesian_to_fractional(cart, cell)
-    return _p1(cell, out, list(elements), f"{vacuum:g} A vacuum along {'abc'[axis]}")
+    return _p1(cell, out, list(elements), f"{vacuum:g} A vacuum along {'abc'[axis]}", range(len(elements)))
+
+
+def _cut_at_largest_gap(frac, axis: int) -> np.ndarray:
+    """*frac* with whole cells added along *axis* so that the largest empty gap is outside.
+
+    Atoms that already span less, or more than one cell (a long molecule), stay.
+    """
+    if len(frac) < 2:
+        return frac
+    along = frac[:, axis]
+    span = float(along.max() - along.min())
+    wrapped = along % 1.0
+    levels = np.sort(wrapped)
+    gaps = np.append(levels[1:], levels[0] + 1.0) - levels
+    widest = int(np.argmax(gaps))
+    if span >= 1.0 or 1.0 - gaps[widest] > span - 1e-6:
+        return frac
+    first = levels[(widest + 1) % len(levels)]
+    moved = frac.copy()
+    moved[:, axis] = wrapped + (wrapped < first - 1e-12)
+    return moved
 
 
 # ---------------------------------------------------------------------------
@@ -695,17 +732,39 @@ def write_poscar(cell, frac, elements, comment: str = "structure") -> str:
     return "\n".join(lines) + "\n"
 
 
+def _poscar_scale(line: str) -> np.ndarray:
+    """The one or three numbers line 2 starts with; the rest is a comment."""
+    values = []
+    for word in line.split()[:3]:
+        try:
+            values.append(float(word))
+        except ValueError:
+            break
+    if not values:
+        raise ValueError("No scale factor on line 2.")
+    if len(values) < 3:
+        values = values[:1]
+    elif min(values) <= 0:
+        raise ValueError("Three scale factors on line 2 must all be positive.")
+    if values[0] == 0:
+        raise ValueError("The scale factor on line 2 is zero.")
+    return np.array(values)
+
+
 def read_poscar(text: str) -> Structure:
-    """A VASP 5 POSCAR / CONTCAR (element names on line 6) as a P 1 structure."""
+    """A VASP 5 POSCAR / CONTCAR (element names on line 6) as a P 1 structure.
+
+    Line 2 holds one scale factor, minus the cell volume, or three factors
+    for x, y and z.  It applies to the vectors and to Cartesian positions.
+    """
     lines = [line.strip() for line in text.splitlines()]
     if len(lines) < 8:
         raise ValueError("Too short for a POSCAR file.")
-    scale = float(lines[1].split()[0])
+    scale = _poscar_scale(lines[1])
     cell = np.array([[float(v) for v in lines[i].split()[:3]] for i in (2, 3, 4)])
-    if scale < 0:  # a negative scale is the volume
-        cell *= (abs(scale) / abs(np.linalg.det(cell))) ** (1.0 / 3.0)
-    else:
-        cell *= scale
+    if len(scale) == 1 and scale[0] < 0:  # a negative scale is the volume
+        scale = (abs(scale) / abs(np.linalg.det(cell))) ** (1.0 / 3.0)
+    cell = cell * scale
     names = lines[5].split()
     if not names or any(
         not n.replace("/", "").replace("_", "").isalpha() for n in names
@@ -728,9 +787,7 @@ def read_poscar(text: str) -> Structure:
         raise ValueError("Fewer positions than the element counts say.")
     positions = np.array(rows, dtype=float)
     if cartesian:
-        frac = geometry.cartesian_to_fractional(
-            positions * (scale if scale > 0 else 1.0), cell
-        )
+        frac = geometry.cartesian_to_fractional(positions * scale, cell)
     else:
         frac = positions
     return _p1(cell, frac, elements, lines[0] or "POSCAR")
@@ -760,13 +817,14 @@ def write_qe(cell, frac, elements) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_extxyz(cell, frac, elements, comment: str = "") -> str:
+def write_extxyz(cell, frac, elements, comment: str = "", pbc=(True, True, True)) -> str:
     """Extended XYZ with the lattice, as ASE and OVITO read it."""
     frac = np.asarray(frac, dtype=float).reshape(-1, 3)
     cell = np.asarray(cell, dtype=float)
     cart = geometry.fractional_to_cartesian(frac, cell)
     lattice = " ".join(f"{v:.10f}" for v in cell.reshape(-1))
-    head = f'Lattice="{lattice}" Properties=species:S:1:pos:R:3 pbc="T T T"'
+    periodic = " ".join("T" if axis else "F" for axis in pbc)
+    head = f'Lattice="{lattice}" Properties=species:S:1:pos:R:3 pbc="{periodic}"'
     if comment:
         head += f' comment="{comment}"'
     lines = [str(len(elements)), head]
@@ -774,6 +832,21 @@ def write_extxyz(cell, frac, elements, comment: str = "") -> str:
         f"{e:3s}" + "".join(f"{v:16.10f}" for v in p) for e, p in zip(elements, cart)
     ]
     return "\n".join(lines) + "\n"
+
+
+def _xyz_columns(header: str) -> dict:
+    """First column of each property in an extended XYZ header, by lower-case name."""
+    import re
+
+    match = re.search(r'Properties\s*=\s*"?([^\s"]+)', header, re.IGNORECASE)
+    if not match:
+        return {"species": 0, "pos": 1}
+    fields = match.group(1).split(":")
+    columns, start = {}, 0
+    for name, _kind, width in zip(fields[::3], fields[1::3], fields[2::3]):
+        columns[name.lower()] = start
+        start += int(width)
+    return columns
 
 
 def read_extxyz(text: str) -> Structure:
@@ -788,11 +861,19 @@ def read_extxyz(text: str) -> Structure:
             'No Lattice="..." in the XYZ header: not a periodic structure.'
         )
     cell = np.array([float(v) for v in match.group(1).split()]).reshape(3, 3)
+    columns = _xyz_columns(lines[1])
+    species = columns.get("species", columns.get("element"))
+    numbers, position = columns.get("z"), columns.get("pos")
+    if position is None or (species is None and numbers is None):
+        raise ValueError("The Properties of the XYZ header name no species or no pos column.")
     elements, cart = [], []
     for line in lines[2 : 2 + count]:
         parts = line.split()
-        elements.append(geometry.normalize_symbol(parts[0]))
-        cart.append([float(v) for v in parts[1:4]])
+        if species is None:
+            elements.append(_symbol(int(parts[numbers])))
+        else:
+            elements.append(geometry.normalize_symbol(parts[species]))
+        cart.append([float(v) for v in parts[position : position + 3]])
     if len(elements) != count:
         raise ValueError("Fewer atoms than the XYZ header says.")
     frac = geometry.cartesian_to_fractional(np.array(cart, dtype=float), cell)
