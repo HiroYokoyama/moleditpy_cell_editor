@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 — 2026-12-24
+
+- "Move atoms with the cell" is on by default in every space group but P 1.
+  Before, changing the cell of a crystal kept the Cartesian positions, so atoms
+  left their special positions and the full cell held more atoms than it should
+  (36 instead of 8 for NaCl). Untick it for the old behaviour; the choice is kept
+  until the panel is closed. P 1 cells keep the Cartesian positions as before.
+
 ## 0.5.7 — 2026-12-23
 
 ### Wrong results
