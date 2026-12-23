@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import lru_cache
 from math import gcd
 from typing import Optional, Union
 
@@ -186,6 +187,74 @@ def elements_for_group(number: int, hall: Optional[int] = None) -> list[Element]
     return elements_from_operations(rotations, translations)
 
 
+@lru_cache(maxsize=8)
+def elements_in_cell(number: int, hall: Optional[int] = None) -> tuple:
+    """Every symmetry element that passes through the closed unit cell.
+
+    The operations of a group are listed up to lattice translations, and each
+    translation puts the element elsewhere: P -1 has inversion centres at 0 and
+    1/2 along every axis, not only at the origin.
+    """
+    from . import symmetry
+
+    steps = np.arange(-3, 4)
+    lattice = np.array(np.meshgrid(steps, steps, steps)).reshape(3, -1).T.astype(float)
+    axes: dict[tuple, AxisElement] = {}
+    planes: dict[tuple, PlaneElement] = {}
+    centres: dict[tuple, CentreElement] = {}
+    rotos: dict[tuple, RotoInversionElement] = {}
+    for rotation, translation in zip(*symmetry.operations_for(number, hall)):
+        kind, order = classify(rotation, translation)
+        if kind in ("identity", "translation"):
+            continue
+        matrix = np.asarray(rotation, dtype=float)
+        shifts = np.asarray(translation, dtype=float) + lattice
+        # W^k = 1: the mean of the powers projects a shift onto the part along
+        # the element (screw or glide); the rest places the element.
+        power, mean, count = matrix, np.eye(3), 1
+        while not np.allclose(power, np.eye(3)):
+            mean, count, power = mean + power, count + 1, power @ matrix
+        along = shifts @ (mean / count).T
+        points = (shifts - along) @ np.linalg.pinv(np.eye(3) - matrix).T
+        if kind == "axis":
+            direction = _rational_vector(_eigvec(matrix, 1.0))
+            pitches = np.round(along @ direction / float(direction @ direction), 6) % 1.0
+            for row in _first_of_each(np.round(points, 6), pitches):
+                segment = clip_axis_to_cell(points[row], direction)
+                if segment is None or np.abs(segment[1] - segment[0]).max() < 1e-6:
+                    continue
+                key = tuple(np.round(np.concatenate(segment), 4) + 0.0)
+                pitch, current = float(pitches[row]), axes.get(key)
+                if current is None or (order, -pitch) > (current.order, -current.pitch):
+                    axes[key] = AxisElement(order, pitch > _TOL, pitch, points[row], direction)
+        elif kind == "plane":
+            normal = _rational_vector(_eigvec(matrix.T, -1.0))
+            offsets = points @ normal
+            for row in _first_of_each(np.round(offsets, 6)[:, None], np.linalg.norm(along, axis=1)):
+                if len(plane_polygon(normal, offsets[row])) < 3:
+                    continue
+                key = (*normal.tolist(), round(float(offsets[row]), 4) + 0.0)
+                size = float(np.linalg.norm(along[row]))
+                if key not in planes or size < np.linalg.norm(planes[key].glide_vector) - _TOL:
+                    planes[key] = PlaneElement(size > _TOL, along[row], normal, float(offsets[row]))
+        else:
+            inside = ((points > -_TOL) & (points < 1.0 + _TOL)).all(axis=1)
+            for point in np.unique(np.round(points[inside], 6), axis=0) + 0.0:
+                if kind == "centre":
+                    centres[tuple(point)] = CentreElement(point=point)
+                else:
+                    direction = _rational_vector(_eigvec(matrix, -1.0))
+                    rotos[(order, *direction.tolist(), *point)] = RotoInversionElement(order, point, direction)
+    return (*axes.values(), *planes.values(), *centres.values(), *rotos.values())
+
+
+def _first_of_each(rows, rank) -> list[int]:
+    """Indices of the distinct *rows*, of equal ones that with the lowest *rank*."""
+    order = np.argsort(rank, kind="stable")
+    _values, first = np.unique(rows[order], axis=0, return_index=True)
+    return order[first].tolist()
+
+
 def clip_axis_to_cell(point, direction) -> Optional[tuple[np.ndarray, np.ndarray]]:
     """Segment of the fractional line point + t*direction inside [0, 1]^3."""
     point = np.asarray(point, dtype=float)
@@ -227,7 +296,9 @@ def plane_polygon(normal, offset: float) -> list[np.ndarray]:
         db = float(normal @ b) - offset
         if abs(da) < 1e-9:
             points.append(a)
-        if da * db < 0.0:
+        if abs(db) < 1e-9:
+            points.append(b)
+        if abs(da) >= 1e-9 and abs(db) >= 1e-9 and da * db < 0.0:
             points.append(a + (b - a) * (da / (da - db)))
     unique: list[np.ndarray] = []
     for point in points:

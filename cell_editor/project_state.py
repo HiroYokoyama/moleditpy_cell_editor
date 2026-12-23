@@ -40,6 +40,10 @@ def state_from_model(model: EditorModel) -> dict:
     }
     if model.hall_number is not None:  # not the standard setting of the group
         state["hall_number"] = int(model.hall_number)
+    if any(model.atom_data):
+        state["atom_data"] = [dict(data) for data in model.atom_data]
+    if not all(model.pbc):
+        state["pbc"] = list(model.pbc)
     return state
 
 
@@ -65,6 +69,13 @@ def model_from_state(state) -> Optional[EditorModel]:
         positions = (
             geometry.fractional_to_cartesian(frac, cell) if len(elements) else None
         )
+        atom_data = state.get("atom_data")
+        if not (
+            isinstance(atom_data, list)
+            and len(atom_data) == len(elements)
+            and all(isinstance(data, dict) for data in atom_data)
+        ):
+            atom_data = None
         return EditorModel(
             elements=elements,
             positions=positions,
@@ -73,17 +84,25 @@ def model_from_state(state) -> Optional[EditorModel]:
             space_group=int(state.get("space_group", 1)),
             name=str(state.get("name", "structure")),
             hall_number=state.get("hall_number"),
+            atom_data=atom_data,
+            pbc=state.get("pbc", (True, True, True)),
         )
     except (KeyError, TypeError, ValueError):
         return None
 
 
 def match(state, mol) -> tuple[Optional[str], Optional[EditorModel]]:
-    """How a saved record fits the restored molecule: ("full" | "cell" | None, model)."""
+    """How a saved record fits the restored molecule: ("full" | "cell" | None, model).
+
+    A ``shown_supercell`` in the record says that the project was saved while
+    MoleditPy held that supercell of the structure for display.
+    """
     model = model_from_state(state)
     if model is None or mol is None or len(model) == 0:
         return None, None
     try:
+        repeats = [int(v) for v in state.get("shown_supercell", (1, 1, 1))]
+        copies = int(np.prod(repeats))
         symbols = [atom.GetSymbol() for atom in mol.GetAtoms()]
         positions = np.asarray(mol.GetConformer().GetPositions(), dtype=float)
     except Exception:
@@ -97,11 +116,11 @@ def match(state, mol) -> tuple[Optional[str], Optional[EditorModel]]:
             display = model.generated(tol)
         except Exception:
             return None, None
-        if list(display.elements) != symbols:
+        if copies * list(display.elements) != symbols:
             continue
-        kind = "cell"
+        kind = "cell" if copies == 1 else None
         # The same up to whole cells: older projects hold wrapped atoms.
-        shift = geometry.cartesian_to_fractional(positions - display.cart, model.cell)
+        shift = geometry.cartesian_to_fractional(positions - np.tile(display.cart, (copies, 1)), model.cell)
         shift = geometry.fractional_to_cartesian(shift - np.round(shift), model.cell)
         if np.abs(shift).max() < POSITION_TOLERANCE:
             return "full", model

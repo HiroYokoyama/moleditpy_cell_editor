@@ -233,3 +233,72 @@ def test_replace_element_counts_and_keeps_positions():
     assert np.allclose(model.positions, before)
     with pytest.raises(ValueError):
         model.replace_element("O", "Xx")
+
+
+def rocksalt() -> EditorModel:
+    return EditorModel(
+        elements=["Na", "Cl"], positions=[[0.0, 0.0, 0.0], [2.82, 2.82, 2.82]],
+        cell=np.eye(3) * 5.64, space_group=225,
+    )
+
+
+def test_atoms_can_move_with_the_cell():
+    pytest.importorskip("spglib")
+    model = rocksalt()
+    model.set_cell_parameters((5.70,) * 3, (90.0,) * 3, keep_fractional=True)
+    assert model.frac_positions[1] == pytest.approx([0.5] * 3)
+    assert len(model.generated().elements) == 8
+
+
+def test_new_cell_parameters_keep_the_orientation_of_the_cell():
+    turn = geometry.rotation_matrix([1.0, 2.0, 3.0], 0.7)
+    model = water_model()
+    model.cell = model.cell @ turn.T
+    old = model.cell.copy()
+    model.set_cell_parameters((10.0, 10.0, 12.0), (90.0, 90.0, 90.0))
+    assert model.cell == pytest.approx(old * [[1.0], [1.0], [1.2]])
+
+
+def test_failed_edit_leaves_no_undo_step():
+    model = water_model()
+    model.push_undo()
+    model.translate(None, [1.0, 0.0, 0.0])
+    model.undo()
+    with pytest.raises(ValueError):
+        with model.edit():
+            model.positions += 1.0
+            model.set_cell_parameters((5.0, 5.0, 5.0), (10.0, 90.0, 170.0))
+    assert not model.can_undo and model.can_redo
+    assert model.positions == pytest.approx(water_model().positions)
+
+
+@pytest.mark.parametrize("axis, index", [("a-axis", 0), ("c-axis", 2), ("Z-axis", 2)])
+def test_fit_adds_the_vdw_margin_on_every_axis(axis, index):
+    model = EditorModel(["C", "C", "O"], [[0, 0, 0], [0, 1.5, 0], [0, 2.9, 0]], cell=np.eye(3) * 30.0)
+    result = model.fit_to_axis([0, 1, 2], [2], axis, 0.5, True)
+    wanted = 2.9 + 2.0 * geometry.vdw_radius("O")
+    assert model.cell_parameters()[0][index] == pytest.approx(wanted)
+    assert result["cell_params"]["abc"[index]] == pytest.approx(wanted)
+
+
+@pytest.mark.parametrize("axis, index", [("b-axis", 1), ("Y-axis", 1)])
+def test_fit_turns_a_molecule_that_points_the_other_way(axis, index):
+    model = EditorModel(["C", "C", "O"], [[5, 5, 5], [5, 3.5, 5], [5, 2.1, 5]], cell=np.eye(3) * 12.0)
+    model.fit_to_axis([0, 1, 2], [2], axis, 0.5, False)
+    along = model.positions[:, index]
+    assert along[2] > along[1] > along[0]
+    assert geometry.detect_bonds(model.positions, model.elements) == [(0, 1, 1), (1, 2, 1)]
+
+
+def test_drag_of_a_symmetry_copy_follows_the_pointer():
+    pytest.importorskip("spglib")
+    cell = geometry.cellpar_to_cell((8.0, 9.0, 10.0), (90.0, 105.0, 90.0))
+    model = EditorModel(["C"], np.array([[0.13, 0.27, 0.31]]) @ cell, cell=cell, space_group=14)
+    before = model.generated()
+    delta = np.array([0.3, -0.2, 0.1])
+    for op in range(4):
+        session = DragSession(model, [0], op)
+        session.apply_delta(delta)
+        moved = model.generated().cart[op] - before.cart[op]
+        session.cancel()
+        assert moved == pytest.approx(delta)

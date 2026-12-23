@@ -14,6 +14,7 @@ carries its own pre-drag snapshot.
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
 from typing import NamedTuple, Optional, Sequence
 
 import numpy as np
@@ -21,6 +22,7 @@ import numpy as np
 from . import geometry, symmetry
 
 MAX_UNDO = 50
+AROMATIC = 4  # bond order of an aromatic bond
 
 
 class DisplayCell(NamedTuple):
@@ -41,6 +43,8 @@ class EditorModel:
         space_group: int = 1,
         name: str = "structure",
         hall_number: Optional[int] = None,
+        atom_data: Optional[Sequence[dict]] = None,
+        pbc: Sequence[bool] = (True, True, True),
     ):
         self.elements: list[str] = [geometry.normalize_symbol(e) for e in elements]
         count = len(self.elements)
@@ -58,6 +62,12 @@ class EditorModel:
         #: (P 21/n, origin choice 1, rhombohedral axes), else None.
         self.hall_number = symmetry.hall_setting(self.space_group, hall_number)
         self.name = str(name)
+        #: What else is known of each atom, only where it is not the default:
+        #: charge, isotope, radical (electrons), occupancy, disorder_group,
+        #: disorder_assembly.
+        self.atom_data: list[dict] = [dict(d) for d in atom_data] if atom_data else [{} for _ in self.elements]
+        #: The periodic directions, kept for the cell record of a slab.
+        self.pbc = tuple(bool(axis) for axis in pbc)
         self._undo: list[dict] = []
         self._redo: list[dict] = []
 
@@ -75,6 +85,8 @@ class EditorModel:
             "space_group": self.space_group,
             "hall_number": self.hall_number,
             "name": self.name,
+            "atom_data": [dict(d) for d in self.atom_data],
+            "pbc": self.pbc,
         }
 
     def restore(self, snap: dict) -> None:
@@ -85,6 +97,19 @@ class EditorModel:
         self.space_group = int(snap["space_group"])
         self.hall_number = snap["hall_number"]
         self.name = str(snap["name"])
+        self.atom_data = [dict(d) for d in snap["atom_data"]]
+        self.pbc = snap["pbc"]
+
+    @contextmanager
+    def edit(self):
+        """One undo step for a change; a change that fails leaves nothing behind."""
+        before = self.snapshot()
+        try:
+            yield
+        except Exception:
+            self.restore(before)
+            raise
+        self.push_undo(before)
 
     def push_undo(self, snap: Optional[dict] = None) -> None:
         self._undo.append(self.snapshot() if snap is None else snap)
@@ -156,13 +181,27 @@ class EditorModel:
 
         For P 1 the generated cell is the asymmetric unit itself, so the
         model's bonds apply directly.  For any other group the display bonds
-        are detected by distance on the generated positions; bonds crossing
-        the cell boundary are not drawn.
+        are detected by distance on the generated positions, with the orders
+        of the asymmetric unit; bonds crossing the cell boundary are not drawn.
         """
         if self.space_group == 1:
             return list(self.bonds)
         display = self.generated() if display is None else display
-        return geometry.detect_bonds(display.cart, display.elements)
+        return self._with_orders(geometry.detect_bonds(display.cart, display.elements), display.source)
+
+    def _with_orders(self, bonds, source) -> list[tuple[int, int, int]]:
+        """Detected *bonds* with the orders of this model; *source* maps their atoms to it."""
+        orders = {(i, j): order for i, j, order in self.bonds if order != 1}
+        if not orders:
+            return bonds
+        return [
+            (i, j, orders.get(tuple(sorted((int(source[i]), int(source[j])))), order))
+            for i, j, order in bonds
+        ]
+
+    def data_of(self, source) -> list[dict]:
+        """The atom data of generated atoms, given the atoms they come from."""
+        return [dict(self.atom_data[int(index)]) for index in source]
 
     def supercell(self, repeats: Sequence[int]) -> tuple[list, np.ndarray, list]:
         """(elements, Cartesian positions, bonds) of a repeated display cell."""
@@ -177,7 +216,8 @@ class EditorModel:
                     elements.extend(display.elements)
                     positions.extend(display.cart + offset)
         cart = np.array(positions, dtype=float).reshape(-1, 3)
-        return elements, cart, geometry.detect_bonds(cart, elements)
+        source = np.tile(display.source, counts[0] * counts[1] * counts[2])
+        return elements, cart, self._with_orders(geometry.detect_bonds(cart, elements), source)
 
     def supercell_lattice(self, repeats: Sequence[int]) -> np.ndarray:
         return self.cell * np.array([float(v) for v in repeats])[:, None]
@@ -190,6 +230,8 @@ class EditorModel:
         """
         elements, cart, bonds = self.supercell(repeats)
         lattice = self.supercell_lattice(repeats)
+        source = self.generated().source
+        self.atom_data = self.data_of(np.tile(source, len(elements) // max(1, len(source))))
         self.elements = list(elements)
         self.positions = np.asarray(cart, dtype=float).reshape(-1, 3)
         self.bonds = [
@@ -204,11 +246,19 @@ class EditorModel:
         display = self.generated()
         return display.frac, list(display.elements)
 
-    def replace(self, structure) -> None:
+    def replace(self, structure) -> bool:
         """Load a :class:`cell_editor.builder.Structure` (asymmetric unit) in place.
 
-        Bonds are detected by distance; callers snapshot first for undo.
+        Bonds are detected by distance; callers snapshot first for undo.  Where
+        the structure names the atoms of the full cell it was made from, their
+        charges, isotopes and bond orders are kept.  Returns False when some
+        had to be dropped.
         """
+        source = None
+        if structure.source is not None:
+            source = self.generated().source[np.asarray(structure.source, dtype=int)]
+        kept = source is not None or not any(self.atom_data)
+        data = [{} for _ in structure.elements] if source is None else self.data_of(source)
         cell = np.asarray(structure.cell, dtype=float).reshape(3, 3)
         frac = np.asarray(structure.frac, dtype=float).reshape(-1, 3)
         self.elements = [geometry.normalize_symbol(e) for e in structure.elements]
@@ -218,28 +268,39 @@ class EditorModel:
         self.cell = cell
         self.space_group = int(structure.space_group)
         self.hall_number = None
-        self.bonds = []
-        if len(self.elements):
-            self.detect_bonds()
+        self.atom_data = data
+        self.pbc = (True, True, True)
+        detected = geometry.detect_bonds(self.positions, self.elements)
+        self.bonds = detected if source is None else self._with_orders(detected, source)
+        return kept
 
     # -- cell and group -------------------------------------------------------
 
-    def set_cell_parameters(self, lengths, angles) -> None:
+    def set_cell_parameters(self, lengths, angles, keep_fractional: bool = False) -> None:
         """Replace the cell, keeping Cartesian positions where they stand.
 
-        The group's crystal-system constraints are applied to the requested
-        parameters first.
+        With *keep_fractional* the atoms move with the cell instead, which
+        keeps them on special positions.  The group's crystal-system
+        constraints are applied to the requested parameters first.  A cell in
+        another orientation than a along x, b in the xy plane keeps it.
         """
         lengths, angles = symmetry.apply_constraints(
             self.space_group, lengths, angles, self.hall_number
         )
-        self.cell = geometry.cellpar_to_cell(lengths, angles)
+        cell = geometry.cellpar_to_cell(lengths, angles)
+        turn = np.linalg.solve(geometry.cellpar_to_cell(*self.cell_parameters()), self.cell)
+        if not np.allclose(turn, np.eye(3), atol=1e-6):
+            cell = cell @ turn
+        frac = self.frac_positions
+        self.cell = cell
+        if keep_fractional and len(self):
+            self.positions = geometry.fractional_to_cartesian(frac, cell)
 
-    def set_space_group(self, number: int) -> None:
+    def set_space_group(self, number: int, keep_fractional: bool = False) -> None:
         self.space_group = int(number)
         self.hall_number = None
         lengths, angles = self.cell_parameters()
-        self.set_cell_parameters(lengths, angles)
+        self.set_cell_parameters(lengths, angles, keep_fractional)
 
     def autofit(self) -> dict:
         """Shrink/grow the cell to the smallest size containing the atoms."""
@@ -256,7 +317,10 @@ class EditorModel:
     # -- atom and bond editing --------------------------------------------------
 
     def set_atom(self, index: int, element: str, position) -> None:
-        self.elements[index] = geometry.normalize_symbol(element)
+        element = geometry.normalize_symbol(element)
+        if element != self.elements[index]:
+            self.atom_data[index] = {}
+        self.elements[index] = element
         self.positions[index] = np.asarray(position, dtype=float)
 
     def replace_element(self, old: str, new: str) -> int:
@@ -272,11 +336,13 @@ class EditorModel:
         for index, element in enumerate(self.elements):
             if element == old:
                 self.elements[index] = new
+                self.atom_data[index].pop("isotope", None)
                 count += 1
         return count
 
     def add_atom(self, element: str, position) -> int:
         self.elements.append(geometry.normalize_symbol(element))
+        self.atom_data.append({})
         self.positions = np.vstack([self.positions, np.asarray(position, dtype=float).reshape(1, 3)])
         return len(self.elements) - 1
 
@@ -287,6 +353,7 @@ class EditorModel:
         keep = [i for i in range(len(self)) if i not in removed]
         remap = {old: new for new, old in enumerate(keep)}
         self.elements = [self.elements[i] for i in keep]
+        self.atom_data = [self.atom_data[i] for i in keep]
         self.positions = self.positions[keep] if keep else np.zeros((0, 3))
         self.bonds = [
             (remap[i], remap[j], order)
@@ -538,6 +605,9 @@ class EditorModel:
         if float(np.linalg.norm(cross)) > 1e-6:
             angle = float(np.arccos(np.clip(float(axis @ target_dir), -1.0, 1.0)))
             self.rotate(None, geometry.rotation_matrix(cross, angle), np.zeros(3))
+        elif float(axis @ target_dir) < 0:  # it points exactly the other way
+            across = np.cross(target_dir, np.eye(3)[int(np.argmin(np.abs(target_dir)))])
+            self.rotate(None, geometry.rotation_matrix(across, np.pi), np.zeros(3))
 
         if cartesian:
             other = [i for i in range(3) if i != ax_idx]
@@ -556,22 +626,25 @@ class EditorModel:
         if vdw_margin:
             chosen = term_indices if len(term_indices) else dir_indices
             max_vdw = max(geometry.vdw_radius(self.elements[i]) for i in chosen)
-            if cartesian:
-                coords = self.positions[:, ax_idx]
-                required = float(coords.max() - coords.min()) + 2.0 * max_vdw
-                lengths, angles = self.cell_parameters()
-                new_lengths = list(lengths)
-                new_lengths[ax_idx] = required
-                self.set_cell_parameters(new_lengths, angles)
-                new_lengths, new_angles = self.cell_parameters()
-                result["cell_params"] = {
-                    "a": new_lengths[0],
-                    "b": new_lengths[1],
-                    "c": new_lengths[2],
-                    "alpha": new_angles[0],
-                    "beta": new_angles[1],
-                    "gamma": new_angles[2],
-                }
+            coords = self.positions @ target_dir
+            required = float(coords.max() - coords.min()) + 2.0 * max_vdw
+            lengths, angles = self.cell_parameters()
+            # Lengths the group keeps equal change together.
+            groups = symmetry.constraints(self.space_group, self.hall_number)["length_groups"]
+            new_lengths = [
+                required if group == groups[ax_idx] else length
+                for length, group in zip(lengths, groups)
+            ]
+            self.set_cell_parameters(new_lengths, angles)
+            new_lengths, new_angles = self.cell_parameters()
+            result["cell_params"] = {
+                "a": new_lengths[0],
+                "b": new_lengths[1],
+                "c": new_lengths[2],
+                "alpha": new_angles[0],
+                "beta": new_angles[1],
+                "gamma": new_angles[2],
+            }
 
         if cartesian:
             check_axes = [i for i in range(3) if i != ax_idx]
@@ -620,8 +693,15 @@ class DragSession:
     without touching the undo stacks.
     """
 
-    def __init__(self, model: EditorModel, indices: Sequence[int]):
+    def __init__(self, model: EditorModel, indices: Sequence[int], op_index: int = 0):
         self._model = model
+        # The grabbed atom may be a symmetry copy; its operation turns the
+        # movement of the asymmetric unit into that of the pointer.
+        self._turn = np.eye(3)
+        if op_index:
+            rotations, _shifts = symmetry.operations_for(model.space_group, model.hall_number)
+            image = np.linalg.inv(model.cell) @ rotations[op_index].T @ model.cell
+            self._turn = np.linalg.inv(image)
         self.indices = sorted({int(i) for i in indices})
         self._before = model.snapshot()
         self._start = model.positions.copy()
@@ -635,7 +715,7 @@ class DragSession:
         if not self._active or not self.indices:
             return
         rows = np.array(self.indices, dtype=int)
-        self._model.positions[rows] = self._start[rows] + np.asarray(delta, dtype=float)
+        self._model.positions[rows] = self._start[rows] + np.asarray(delta, dtype=float) @ self._turn
 
     def commit(self) -> None:
         if not self._active:

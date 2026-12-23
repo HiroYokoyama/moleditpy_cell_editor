@@ -124,4 +124,4 @@ def test_bond_search_of_a_large_cell_is_fast():
     start = time.perf_counter()
     bonds = geometry.detect_bonds(grid, ["Fe"] * len(grid))
     assert len(bonds) == 3 * 20 * 20 * 19
-    assert time.perf_counter() - start < 5.0  # comparing all pairs takes over a minute
+    assert time.perf_counter() - start < 5.0  # comparing all 32 million pairs one by one is not

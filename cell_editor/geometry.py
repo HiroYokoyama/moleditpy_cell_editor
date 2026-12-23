@@ -254,7 +254,6 @@ def bonded_pairs(positions, symbols, mult: float = 1.15) -> np.ndarray:
     points = positions[rows]
     width = max(mult * 2.0 * float(radii.max()), 1e-3)
     boxes = np.floor((points - points.min(axis=0)) / width).astype(np.int64) + 1
-    # Only the order of the occupied boxes matters, which keeps the keys small.
     size = boxes.max(axis=0) + 2
     strides = np.array([size[1] * size[2], size[2], 1], dtype=np.int64)
     keys = boxes @ strides

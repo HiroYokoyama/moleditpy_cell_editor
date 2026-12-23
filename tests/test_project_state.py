@@ -64,3 +64,16 @@ def test_other_molecule_or_bad_record_is_dropped():
         {**state, "elements": ["Qq", "O"]}, host.mol_from_model(model)
     ) == (None, None)
     assert project_state.match(state, None) == (None, None)
+
+
+def test_atom_data_and_periodic_directions_are_saved():
+    model = EditorModel(
+        ["Na", "Cl"], [[0, 0, 0], [2, 2, 2]], cell=np.eye(3) * 5.0,
+        atom_data=[{"charge": 1}, {"occupancy": 0.5}], pbc=(True, True, False),
+    )
+    state = json.loads(json.dumps(project_state.state_from_model(model)))
+    back = project_state.model_from_state(state)
+    assert back.atom_data == model.atom_data and back.pbc == model.pbc
+    del state["atom_data"], state["pbc"]  # as version 0.5.6 wrote it
+    old = project_state.model_from_state(state)
+    assert old.atom_data == [{}, {}] and old.pbc == (True, True, True)
