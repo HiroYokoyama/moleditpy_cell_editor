@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.5.7 — 2026-12-23
+
+### Wrong results
+
+- **POSCAR files with a negative scale (a volume) and Cartesian positions, or
+  with three scale factors, were read with wrong positions or a wrong cell.** The
+  factor is applied to both now, as VASP does. Load these files again.
+- **A supercell matrix with a negative determinant, and a left-handed cell in a
+  POSCAR, an extended XYZ file or a `moleditpy_cell` record, gave the mirror
+  image.** The cell vectors are reversed instead, and the message says so. Redo
+  such cells of chiral crystals.
+- **Set Vacuum tore a layer that crosses the cell boundary**, such as MoS2 with
+  Mo at z = 0. The cell is cut at the largest empty gap now. Check slabs and
+  layers made this way.
+- **Charges, isotopes, radicals and aromatic bonds were lost when atoms, bonds or
+  the cell changed**, for example after deleting a molecule or making a
+  supercell, so an input generator could write charge 0 for an ion. They are kept
+  now; the message says so when a builder cannot keep them (Find Symmetry,
+  Primitive Cell, a slab of a centred cell). Check the charge in inputs made from
+  such structures. Other conformers stay as long as the molecule only shifts.
+- **Labels such as HO1 and CD1 were read as holmium and cadmium** in a CIF without
+  type symbols. The chemical formula in the file decides now. D is read as
+  hydrogen-2.
+- **The extended XYZ reader ignored `Properties=`** and took columns 1 to 4,
+  whatever they held.
+- **Dragging a symmetry copy moved it in another direction than the pointer.**
+- **Delete, Group and Fit dialogs kept old atom numbers** after an atom was removed,
+  an undo or a new file, and then moved other atoms than those picked. They close
+  now.
+- The `origin` of a `moleditpy_cell` record was dropped without moving the atoms,
+  and a record of a slab came back as periodic in all directions.
+
+### Other fixes
+
+- A CIF with partly occupied or disordered sites says so when it is loaded. All
+  sites are still loaded, but Save CIF writes their occupancies and disorder
+  groups instead of 1.0000, and Export says when it writes them as full atoms.
+- Atom sites without readable coordinates and a cut last line are reported.
+- A CIF with several structures asks which one to load.
+- New option "Move atoms with the cell" (off): Apply keeps the fractional
+  coordinates, as a lattice scan of a crystal needs. Without it atoms can leave
+  their special positions; the panel now says when the number of atoms changed.
+- A project saved while the bonds were hidden or a supercell was shown gets its
+  real structure back when it is opened. Before, the copy for display was all that
+  was left. (The file itself still holds the copy, because MoleditPy stores the
+  molecule before it asks the plugin.)
+- Large cells: bonds are searched among neighbours only, and a supercell of more
+  than 10,000 atoms is not displayed.
+- "Add VdW radius margin" works for the a, b and c axis too, and Fit to Axis turns
+  a molecule that points exactly the other way.
+- Rotate into Cell reports degrees, not radians.
+- Changed cell parameters keep the orientation of a cell that does not have a
+  along x.
+- A CIF in P 1 shows its bonds when it is loaded.
+- All symmetry elements in the cell are drawn: P -1 shows all its inversion
+  centres, not only the one at the origin.
+- Edits of the table, cell, group and bonds mark the project as modified, and a
+  refused cell no longer leaves an empty undo step or clears Redo.
+
 ## 0.5.6 — 2026-12-23
 
 - **Wrong results, 0.5.5 and earlier: a CIF in another setting than the standard

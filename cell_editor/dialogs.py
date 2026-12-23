@@ -206,12 +206,17 @@ class FitDialog(QDialog):
         try:
             dir_indices = self._parse_indices(self._dir_input.toPlainText().strip())
             term_indices = self._parse_indices(self._term_input.toPlainText().strip())
+            position = float(self._pos_input.text())
+            if len(dir_indices) < 2:
+                raise ValueError("At least 2 direction atoms are required.")
+            if not 0.0 <= position <= 1.0:
+                raise ValueError("Position must be between 0.0 and 1.0")
             self._push_undo()
             result = self._model.fit_to_axis(
                 dir_indices,
                 term_indices,
                 self._axis_combo.currentText(),
-                float(self._pos_input.text()),
+                position,
                 self._vdw_check.isChecked(),
             )
             if "cell_params" in result:

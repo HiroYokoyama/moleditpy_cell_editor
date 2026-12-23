@@ -12,7 +12,7 @@ the layout as it is.  The menu action toggles the panel.
 """
 
 PLUGIN_NAME = "Cell Editor"
-PLUGIN_VERSION = "0.5.6"
+PLUGIN_VERSION = "0.5.7"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Edit the current molecule as a crystal: cell parameters, space-group "
@@ -26,6 +26,9 @@ PLUGIN_SUPPORTED_MOLEDITPY_VERSION = ">=5.0.0, <6.0.0"
 _WINDOW_ID = "cell_editor"
 _DOCK_OBJECT_NAME = "CellEditorDock"
 _PANEL_WIDTH = 380
+
+#: In a saved state: MoleditPy's molecule was only a display copy of the structure.
+_DISPLAY_KEYS = ("bonds_hidden", "shown_supercell")
 
 #: A project's saved editor state waiting for the panel (see project_state).
 _pending_state = None
@@ -126,7 +129,10 @@ def _save_state(context):
     panel = _panel_of(context)
     model = getattr(panel, "model", None) if panel is not None else None
     if model is not None and len(model):
-        return project_state.state_from_model(model)
+        # MoleditPy has stored its molecule before it asks for this state. While
+        # that is a display copy (no bonds, or a supercell), say so: the structure
+        # itself is put back when the project is opened.
+        return {**project_state.state_from_model(model), **panel.display_copy()}
     return _pending_state or {}
 
 
@@ -162,8 +168,12 @@ def _apply_loaded_state(context) -> None:
     if kind is None:
         _pending_state = None
         return
+    if kind == "full" and any(key in _pending_state for key in _DISPLAY_KEYS):
+        mol = host.mol_from_model(model)
+        context.current_molecule = mol
+        _pending_state = {k: v for k, v in _pending_state.items() if k not in _DISPLAY_KEYS}
     try:
-        mol.SetProp(host.CELL_PROPERTY, host.cell_property_value(model.cell))
+        mol.SetProp(host.CELL_PROPERTY, host.cell_property_value(model.cell, model.pbc))
     except Exception:
         pass
     panel = _panel_of(context)

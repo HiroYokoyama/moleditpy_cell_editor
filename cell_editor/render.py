@@ -71,6 +71,27 @@ def _axis_mesh(start, end, dashed: bool) -> pv.PolyData:
     return mesh
 
 
+def _joined(parts) -> pv.PolyData:
+    """One mesh of many polygons (point arrays) or line meshes."""
+    points, cells, start = [], [], 0
+    polygons = isinstance(parts[0], np.ndarray)
+    for part in parts:
+        corners = part if polygons else np.asarray(part.points)
+        if polygons:
+            cells.append(np.concatenate([[len(part)], start + np.arange(len(part))]))
+        else:  # segments: 2, i, j
+            segments = np.asarray(part.lines).reshape(-1, 3).copy()
+            segments[:, 1:] += start
+            cells.append(segments.ravel())
+        points.append(corners)
+        start += len(corners)
+    if polygons:
+        return pv.PolyData(np.vstack(points), faces=np.concatenate(cells))
+    mesh = pv.PolyData(np.vstack(points))
+    mesh.lines = np.concatenate(cells)
+    return mesh
+
+
 def _cell_corners(cell: np.ndarray) -> list[np.ndarray]:
     origin = np.zeros(3)
     return [
@@ -391,43 +412,40 @@ class HostScene:
                 logging.debug("Selection highlight %s failed", name, exc_info=True)
 
     def _add_elements(self, plotter, elements, cell: np.ndarray) -> None:
-        for index, element in enumerate(elements):
+        # One actor per kind and colour: a cubic cell holds hundreds of elements.
+        planes: dict = {}
+        axes: dict = {}
+        centres: list = []
+        for element in elements:
+            if isinstance(element, elements3d.PlaneElement):
+                polygon = elements3d.plane_polygon(element.normal, element.offset)
+                if len(polygon) >= 3:
+                    color = _GLIDE_COLOR if element.glide else _MIRROR_COLOR
+                    planes.setdefault(color, []).append(np.array(polygon) @ cell)
+            elif isinstance(element, elements3d.CentreElement):
+                centres.append(np.asarray(element.point) @ cell)
+            else:
+                rotoinversion = isinstance(element, elements3d.RotoInversionElement)
+                if rotoinversion:
+                    centres.append(np.asarray(element.point) @ cell)
+                segment = elements3d.clip_axis_to_cell(element.point, element.direction)
+                if segment is None:
+                    continue
+                color = _ROTO_COLOR if rotoinversion else _AXIS_COLORS.get(element.order, _ROTO_COLOR)
+                start, end = (np.asarray(p) @ cell for p in segment)
+                axes.setdefault(color, []).append(
+                    _axis_mesh(start, end, not rotoinversion and element.screw)
+                )
+        meshes = [
+            (_joined(polygons), {"color": color, "opacity": 0.35}) for color, polygons in planes.items()
+        ]
+        meshes += [(_joined(lines), {"color": color, "line_width": 3}) for color, lines in axes.items()]
+        if centres:
+            meshes.append((_glyph_mesh(centres, [0.09] * len(centres)), {"color": _CENTRE_COLOR}))
+        for index, (mesh, style) in enumerate(meshes):
             name = ELEMENT_NAME.format(index)
             try:
-                if isinstance(element, elements3d.PlaneElement):
-                    polygon = elements3d.plane_polygon(element.normal, element.offset)
-                    if len(polygon) < 3:
-                        continue
-                    points = np.array(polygon) @ cell
-                    faces = np.concatenate([[len(points)], np.arange(len(points))])
-                    mesh = pv.PolyData(points, faces=faces)
-                    color = _GLIDE_COLOR if element.glide else _MIRROR_COLOR
-                    plotter.add_mesh(mesh, color=color, opacity=0.35, pickable=False, name=name)
-                    self._track(name)
-                elif isinstance(element, (elements3d.AxisElement, elements3d.RotoInversionElement)):
-                    segment = elements3d.clip_axis_to_cell(element.point, element.direction)
-                    if segment is None:
-                        continue
-                    start, end = (np.asarray(p) @ cell for p in segment)
-                    if isinstance(element, elements3d.RotoInversionElement):
-                        color, dashed = _ROTO_COLOR, False
-                    else:
-                        color, dashed = _AXIS_COLORS.get(element.order, _ROTO_COLOR), element.screw
-                    plotter.add_mesh(_axis_mesh(start, end, dashed), color=color, line_width=3, pickable=False, name=name)
-                    self._track(name)
-                    if isinstance(element, elements3d.RotoInversionElement):
-                        centre = np.asarray(element.point) @ cell
-                        plotter.add_mesh(
-                            pv.Icosahedron(radius=0.09, center=centre),
-                            color=_CENTRE_COLOR, pickable=False, name=name + "_centre",
-                        )
-                        self._track(name + "_centre")
-                elif isinstance(element, elements3d.CentreElement):
-                    centre = np.asarray(element.point) @ cell
-                    plotter.add_mesh(
-                        pv.Icosahedron(radius=0.09, center=centre),
-                        color=_CENTRE_COLOR, pickable=False, name=name,
-                    )
-                    self._track(name)
+                plotter.add_mesh(mesh, pickable=False, name=name, **style)
+                self._track(name)
             except Exception:
-                continue
+                logging.debug("Symmetry element %s failed", name, exc_info=True)

@@ -7,7 +7,7 @@ parameters, space-group symmetry, and direct manipulation of atoms, plus
 the builders a calculation needs: crystal prototypes, symmetry finding,
 primitive and Niggli cells, supercell matrices, surface slabs and vacuum, and
 export to VASP, Quantum ESPRESSO and extended XYZ.
-Version 0.5.6.
+Version 0.5.7.
 
 ![SrTiO3 perovskite shown as a 2 x 2 x 2 supercell: cell parameters, space group Pm-3m, formula, Z and density](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_cell_editor/main/img/main.png)
 
@@ -103,7 +103,8 @@ MoleditPy the bonded structure.
 ## Features
 
 - **Cell editing** — set a/b/c and alpha/beta/gamma directly; changing the
-  cell keeps the atoms where they stand in Cartesian space. Auto-fit shrinks
+  cell keeps the atoms where they stand in Cartesian space, or moves them with
+  the cell if "Move atoms with the cell" is ticked. Auto-fit shrinks
   or grows the cell to the smallest size containing the atoms (van der Waals
   aware, angles preserved).
 - **Space groups** — all 230 groups from spglib's database. The editor holds
@@ -165,7 +166,7 @@ the molecule currently open in MoleditPy:
 While the panel is open, every change is pushed to the host immediately:
 the host's current molecule is the generated full cell, with the cell
 recorded in the `moleditpy_cell` property (compact JSON: lattice rows in
-Angstrom, zero origin, full periodicity) — the convention shared with the
+Angstrom, zero origin, periodic directions) — the convention shared with the
 other MoleditPy cell tools, so e.g. the Large System Viewer draws the cell.
 If the molecule is changed in MoleditPy itself (optimized, edited, replaced, or
 its undo used), the editor loads it when the panel is shown again or the pointer
