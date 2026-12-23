@@ -7,7 +7,7 @@ parameters, space-group symmetry, and direct manipulation of atoms, plus
 the builders a calculation needs: crystal prototypes, symmetry finding,
 primitive and Niggli cells, supercell matrices, surface slabs and vacuum, and
 export to VASP, Quantum ESPRESSO and extended XYZ.
-Version 0.5.5.
+Version 0.5.6.
 
 ![SrTiO3 perovskite shown as a 2 x 2 x 2 supercell: cell parameters, space group Pm-3m, formula, Z and density](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_cell_editor/main/img/main.png)
 
@@ -141,9 +141,14 @@ MoleditPy the bonded structure.
   instead: the tiled atoms become the asymmetric unit of the supercell
   lattice in P 1, as a single undoable step (refused above 10,000
   atoms).
-- **CIF I/O** — load CIF files (cell, sites in fractional or Cartesian form,
-  space group by number, name, or symmetry-operation loop) and save CIF with
-  the space group, its operation loop and the asymmetric-unit sites.
+- **CIF I/O** — load CIF files (cell, sites in fractional or Cartesian form)
+  and save CIF with the space group, its operation loop and the
+  asymmetric-unit sites. The file's own symmetry operations are used, so a
+  structure in another setting (P 21/n, origin choice 1, rhombohedral axes)
+  keeps it; the setting is named above the list of operations. A file without
+  operations is read by its Hall symbol, name or number, and the panel says
+  which group was used. If the operations belong to no known setting, the full
+  cell is loaded in P 1, with a note.
 - **Undo/redo** — snapshot stack of 50 for every operation (the panel's own
   Undo/Redo buttons; the host's Ctrl+Z keeps driving the host's history).
 
@@ -162,6 +167,11 @@ the host's current molecule is the generated full cell, with the cell
 recorded in the `moleditpy_cell` property (compact JSON: lattice rows in
 Angstrom, zero origin, full periodicity) — the convention shared with the
 other MoleditPy cell tools, so e.g. the Large System Viewer draws the cell.
+If the molecule is changed in MoleditPy itself (optimized, edited, replaced, or
+its undo used), the editor loads it when the panel is shown again or the pointer
+comes back to it, and before its next change. The panel says so, and its Undo
+brings back the editor's structure. An asymmetric unit cannot be kept then: the
+full cell comes back in P 1, unless it is an earlier structure of the editor.
 **Apply to MoleditPy** additionally records a host undo checkpoint and marks
 the project modified, like an explicit commit of the current state.
 
@@ -200,7 +210,12 @@ the project modified, like an explicit commit of the current state.
   full-cell display bonds are detected by distance on the generated
   positions. Bonds crossing the cell boundary are not drawn.
 - Displayed atom positions are not wrapped into the cell (the Wrap button
-  does that explicitly), so what you see is where atoms actually are.
+  does that explicitly), so what you see is where atoms actually are. The
+  symmetry copies of a molecule are moved as a whole, so that its centre lies in
+  the cell. Exported files hold wrapped positions.
+- Two symmetry images of one atom closer than 0.05 Å are one atom on a special
+  position, so 0.3333 is read as 1/3. Different atoms of the asymmetric unit are
+  never merged.
 - **Project files.** MoleditPy saves the molecule without its RDKit
   properties, so the Cell Editor stores its own state in the project
   (`.pmeprj`): the asymmetric unit, the space group, the cell and the bonds.

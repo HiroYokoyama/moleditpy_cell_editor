@@ -227,6 +227,38 @@ def autofit_cell_params(positions, radii, cell) -> dict:
     }
 
 
+def bonded_to(index: int, positions, radii, mult: float = 1.15, cell=None) -> np.ndarray:
+    """Mask of the atoms within bonding distance of atom *index*.
+
+    With *cell*, the nearest periodic image of each atom counts.
+    """
+    offsets = positions - positions[index]
+    if cell is not None:
+        frac = cartesian_to_fractional(offsets, cell)
+        offsets = fractional_to_cartesian(frac - np.round(frac), cell)
+    distance = np.linalg.norm(offsets, axis=1)
+    return (distance > 1e-6) & (distance < mult * (radii + radii[index]))
+
+
+def molecules(positions, symbols, mult: float = 1.15) -> list[list[int]]:
+    """Index lists of the atoms connected by bonding distances, as the atoms stand."""
+    positions = np.asarray(positions, dtype=float).reshape(-1, 3)
+    radii = np.array([covalent_radius(symbol) for symbol in symbols])
+    free = np.ones(len(positions), dtype=bool)
+    found: list[list[int]] = []
+    for start in range(len(positions)):
+        if not free[start]:
+            continue
+        free[start] = False
+        members = [start]
+        for index in members:  # grows while it is walked
+            for other in np.nonzero(bonded_to(index, positions, radii, mult) & free)[0]:
+                free[other] = False
+                members.append(int(other))
+        found.append(members)
+    return found
+
+
 def detect_bonds(positions, symbols, mult: float = 1.15) -> list[tuple[int, int, int]]:
     """Distance-based bonds: pairs closer than mult * (covalent radii sum)."""
     positions = np.asarray(positions, dtype=float)

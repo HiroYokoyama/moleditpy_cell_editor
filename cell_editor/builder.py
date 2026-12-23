@@ -259,7 +259,9 @@ def find_symmetry(cell, frac, elements, symprec: float = 1e-3) -> Structure:
     lengths, angles = geometry.cell_to_cellpar(std_lattice)
     lengths, angles = symmetry.apply_constraints(number, lengths, angles)
     new_cell = geometry.cellpar_to_cell(lengths, angles)
-    generated = symmetry.generate(au_frac, au_elements, number, tol=max(symprec, 1e-5))
+    generated = symmetry.generate(
+        au_frac, au_elements, number, tol=max(symprec, symmetry.MERGE_TOLERANCE), cell=new_cell
+    )
     if len(generated.elements) != len(std_types):
         raise ValueError(
             f"Space group {number} found, but its asymmetric unit regenerates "

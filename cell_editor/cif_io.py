@@ -2,13 +2,15 @@
 
 The writer emits the cell, the space group (name and number), the symmetry
 operation loop and the asymmetric-unit sites.  The reader treats the sites
-in the file as an asymmetric unit: it reads the group from the number tag,
-the name tag, or by matching the file's operation loop against the
-database, and never expands symmetry itself.
+in the file as an asymmetric unit.  The file's own operation loop decides the
+group and its setting; the Hall symbol, the name and the number are used only
+without one.  Operations that belong to none of spglib's settings are applied
+here, and the full cell is returned in P 1.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 import numpy as np
@@ -26,6 +28,18 @@ _SYMOP_KEYS = (
     "_space_group_symop_operation_xyz",
     "_space_group_symop.operation_xyz",
 )
+# A magnetic CIF lists the operations and, apart from them, the centring
+# translations of the magnetic cell, which its sites belong to.
+_MAGNETIC_OPERATION_KEYS = (
+    "_space_group_symop_magn_operation.xyz",
+    "_space_group_symop_magn_operation_xyz",
+)
+_MAGNETIC_CENTERING_KEYS = (
+    "_space_group_symop_magn_centering.xyz",
+    "_space_group_symop_magn_centering_xyz",
+)
+_ALL_SYMOP_KEYS = _SYMOP_KEYS + _MAGNETIC_OPERATION_KEYS + _MAGNETIC_CENTERING_KEYS
+_HALL_KEYS = ("_space_group_name_hall", "_symmetry_space_group_name_hall")
 _FRACT_KEYS = ("_atom_site.fract_x", "_atom_site.fract_y", "_atom_site.fract_z")
 _CART_KEYS = ("_atom_site.cartn_x", "_atom_site.cartn_y", "_atom_site.cartn_z")
 
@@ -81,17 +95,44 @@ def _logical_lines(text: str) -> list[str]:
     return lines
 
 
+def _symop_values(line: str, headers: list[str]) -> list[str]:
+    """Values of one loop line, an unquoted ``x, y, z`` as one value."""
+    values = _tokens(line)
+    before = len(headers) - 1
+    if (
+        headers
+        and headers[-1] in _ALL_SYMOP_KEYS
+        and len(values) > before + 1
+        and values[before].count(",") < 2
+        and "," in line
+    ):
+        return values[:before] + ["".join(values[before:])]
+    return values
+
+
+def _has_sites(headers) -> bool:
+    return any(key in headers for key in _FRACT_KEYS + _CART_KEYS)
+
+
 def _parse(text: str):
+    """(tags, loops, name) of the last structure in the file.
+
+    Data blocks without sites are read along with it; the tags and loops of
+    another structure are not, so its symmetry cannot be mixed in.
+    """
     lines = _logical_lines(text)
     tags: dict[str, str] = {}
     loops: list[tuple[list[str], list[dict[str, str]]]] = []
     name = ""
+    blocks = [(tags, loops, name)]
     index = 0
     while index < len(lines):
         line = lines[index]
         lower = line.lower()
         if lower.startswith("data_"):
+            tags, loops = {}, []
             name = line[5:].strip() or name
+            blocks.append((tags, loops, name))
             index += 1
             continue
         if lower == "loop_":
@@ -106,7 +147,7 @@ def _parse(text: str):
                 current_lower = current.lower()
                 if current_lower == "loop_" or current.startswith("_") or current_lower.startswith("data_"):
                     break
-                values.extend(_tokens(current))
+                values.extend(_symop_values(current, headers))
                 index += 1
             rows = []
             if headers:
@@ -123,7 +164,16 @@ def _parse(text: str):
                 tags[parts[0].lower()] = lines[index + 1]
                 index += 1
         index += 1
-    return tags, loops, name
+    structures = [block for block in blocks if any(_has_sites(h) for h, _rows in block[1])]
+    if not structures:
+        return tags, loops, name
+    own_tags, own_loops, name = structures[-1]
+    others = [block for block in blocks if block not in structures]
+    tags = {}
+    for block_tags, _loops, _name in others:
+        tags.update(block_tags)
+    tags.update(own_tags)
+    return tags, own_loops + [loop for block in others for loop in block[1]], name
 
 
 def _number(raw: str) -> float:
@@ -152,22 +202,141 @@ def _element_from_label(raw: str) -> str:
     return "X"
 
 
-def _group_from_operations(operations) -> Optional[int]:
-    if len(operations) <= 1 or not symmetry.SPGLIB_AVAILABLE:
-        return None
+def _operations_from_loop(loops, keys) -> list[tuple[np.ndarray, np.ndarray]]:
+    """The operations of the first loop that lists any under one of *keys*."""
+    for headers, rows in loops:
+        key = next((name for name in headers if name in keys), None)
+        if key is None:
+            continue
+        operations = []
+        for row in rows:
+            text = str(row[key]).strip()
+            if text in ("?", ".", ""):  # an unfilled template row
+                continue
+            parts = text.split(",")
+            if key not in _SYMOP_KEYS and len(parts) == 4:
+                parts = parts[:3]  # the fourth is time reversal; it moves no atom
+            try:
+                rotation, translation = symmetry.parse_symmetry_operation(",".join(parts))
+                if (
+                    np.abs(rotation - np.round(rotation)).max() > 1e-6
+                    or abs(abs(np.linalg.det(rotation)) - 1.0) > 1e-6
+                ):
+                    raise ValueError("not a symmetry operation of a lattice")
+            except (ValueError, ZeroDivisionError) as exc:
+                raise ValueError(
+                    f"The symmetry operation {text!r} cannot be read. Without it atoms of "
+                    "the crystal would be missing; correct it in the file."
+                ) from exc
+            operations.append((rotation, translation))
+        if operations:
+            return operations
+    return []
 
-    def _key(ops):
-        rotations, translations = ops
-        return {
-            (tuple(int(v) for v in r.flat), tuple(np.round(np.asarray(t) % 1.0, 5)))
-            for r, t in zip(rotations, translations)
-        }
 
-    wanted = _key(operations)
-    for info in symmetry.space_groups():
-        if _key(symmetry.operations_for(info.number)) == wanted:
-            return info.number
-    return None
+def _operations(loops) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Every symmetry operation the file lists, centring translations included."""
+    magnetic = _operations_from_loop(loops, _MAGNETIC_OPERATION_KEYS)
+    centrings = _operations_from_loop(loops, _MAGNETIC_CENTERING_KEYS)
+    if not magnetic and not centrings:
+        return _operations_from_loop(loops, _SYMOP_KEYS)
+    identity = [(np.eye(3), np.zeros(3))]
+    return [
+        (turn @ rotation, turn @ translation + shift)
+        for turn, shift in centrings or identity
+        for rotation, translation in magnetic or identity
+    ]
+
+
+def _tag(tags, keys) -> str:
+    """The first of *keys* the file fills in, or an empty string."""
+    values = (str(tags[key]).strip() for key in keys if key in tags)
+    return next((value for value in values if value not in ("", "?", ".")), "")
+
+
+def _named_setting(tags, declared: Optional[int], lengths, angles):
+    """The Hall number the file's symbols and group number stand for, or None."""
+    named = [symmetry.settings_for_hall_symbol(_tag(tags, _HALL_KEYS))]
+    named += [symmetry.settings_for_symbol(_tag(tags, (key,))) for key in _SYMBOL_KEYS]
+    if declared is not None:
+        # The number decides the group and a symbol only the setting.
+        of_group = symmetry.settings_for_number(declared)
+        named = [[hall for hall in halls if hall in of_group] for halls in named] + [of_group]
+    halls = next((halls for halls in named if halls), [])
+    fitting = [hall for hall in halls if symmetry.fits_cell(hall, lengths, angles)]
+    return next(iter(fitting or halls), None)
+
+
+def _space_group(tags, loops, lengths, angles):
+    """(number, Hall number or None, operations to apply here, note).
+
+    The operations are None unless they belong to no known setting; then the
+    number is 1.
+    """
+    declared = None
+    try:
+        declared = int(_number(_tag(tags, _NUMBER_KEYS)))
+    except ValueError:
+        pass
+    if declared is not None and not 1 <= declared <= 230:  # 0 stands for "not known"
+        declared = None
+    symbol = _tag(tags, _SYMBOL_KEYS) or _tag(tags, _HALL_KEYS)
+    group = symbol or (f"No. {declared}" if declared else "")
+
+    operations = _operations(loops)
+    if operations:
+        rotations = np.array([rotation for rotation, _ in operations])
+        translations = np.array([translation for _, translation in operations])
+        if (np.abs(rotations - np.eye(3)) < 1e-6).all() and (
+            np.abs(translations - np.round(translations)) < 1e-6
+        ).all():
+            note = ""
+            if (declared or 1) != 1:
+                note = (
+                    f"The file names the space group {group} but lists only the operation x, y, z; "
+                    "its atoms were loaded as they are, in P 1."
+                )
+            return 1, None, None, note
+        hall = symmetry.setting_for_operations(rotations, translations)
+        if hall is not None:
+            number = symmetry.number_of_setting(hall)
+            note = ""
+            if declared not in (None, number):
+                note = (
+                    f"The symmetry operations in the file belong to space group No. {number}, "
+                    f"not to No. {declared} as it says; the operations were used."
+                )
+            return number, symmetry.hall_setting(number, hall), None, note
+        # The identity goes first; the atoms in the file exist, listed or not.
+        rotations = np.concatenate([np.eye(3)[None], rotations])
+        translations = np.concatenate([np.zeros((1, 3)), translations])
+        reason = "are not a known setting of a space group"
+        if not symmetry.SPGLIB_AVAILABLE:
+            reason = "cannot be kept without spglib"
+        return 1, None, (rotations, translations), (
+            f"The symmetry operations in the file{f' ({group})' if group else ''} {reason}; "
+            "the full cell was loaded in P 1."
+        )
+
+    hall = _named_setting(tags, declared, lengths, angles)
+    if hall is not None:
+        number = symmetry.number_of_setting(hall)
+        if number == 1:
+            return 1, None, None, ""
+        hall = symmetry.hall_setting(number, hall)
+        used = symmetry.info_for(number, hall).full_symbol
+        return number, hall, None, (
+            f"The file lists no symmetry operations; those of {used} (No. {number}) were used."
+        )
+    if declared is not None:  # no spglib: the caller says what is missing
+        return declared, None, None, ""
+    note = ""
+    if group and re.sub(r"[\s_]", "", group).upper() != "P1":
+        note = (
+            f"The space group {group} is not known and the file lists no symmetry operations; "
+            "only the atoms in the file were loaded, in P 1."
+        )
+    return 1, None, None, note
 
 
 def read_cif(text: str) -> dict:
@@ -180,16 +349,8 @@ def read_cif(text: str) -> dict:
     cell = geometry.cellpar_to_cell(lengths, angles)
 
     atom_rows: list[dict[str, str]] = []
-    operations = []
     for headers, rows in loops:
-        if any(key in headers for key in _SYMOP_KEYS):
-            key = next(k for k in _SYMOP_KEYS if k in headers)
-            for row in rows:
-                try:
-                    operations.append(symmetry.parse_symmetry_operation(row[key]))
-                except ValueError:
-                    continue
-        if any(key in headers for key in _FRACT_KEYS + _CART_KEYS):
+        if _has_sites(headers):
             atom_rows = rows
     if not atom_rows:
         raise ValueError("CIF does not contain readable atom positions.")
@@ -216,39 +377,26 @@ def read_cif(text: str) -> dict:
     if not frac:
         raise ValueError("CIF does not contain readable atom positions.")
 
-    number: Optional[int] = None
-    for key in _NUMBER_KEYS:
-        if key in tags:
-            try:
-                number = int(_number(tags[key]))
-            except ValueError:
-                number = None
-            break
-    if number is None:
-        for key in _SYMBOL_KEYS:
-            if key in tags:
-                number = symmetry.number_for_symbol(tags[key])
-                if number is not None:
-                    break
-    if number is None and operations:
-        rotations = np.array([op[0] for op in operations])
-        translations = np.array([op[1] for op in operations])
-        number = _group_from_operations((rotations, translations))
-    if number is None:
-        number = 1
+    number, hall, operations, note = _space_group(tags, loops, lengths, angles)
+    positions = np.array(frac, dtype=float)
+    if operations is not None:
+        full = symmetry.expand(positions, elements, operations, cell=cell)
+        positions, elements = full.frac, full.elements
 
     return {
         "elements": elements,
-        "frac": np.array(frac, dtype=float),
+        "frac": positions,
         "lengths": lengths,
         "angles": angles,
         "space_group": number,
+        "hall_number": hall,
+        "note": note,
         "name": name or "structure",
     }
 
 
 def write_cif(model, name: Optional[str] = None) -> str:
-    info = symmetry.info_for(model.space_group)
+    info = symmetry.info_for(model.space_group, model.hall_number)
     lengths, angles = model.cell_parameters()
     lines = [
         f"data_{(name or model.name or 'structure').replace(' ', '_')}",
@@ -263,7 +411,7 @@ def write_cif(model, name: Optional[str] = None) -> str:
         "loop_",
         "_symmetry_equiv_pos_as_xyz",
     ]
-    lines += [f"  '{op}'" for op in symmetry.operations_as_xyz(model.space_group)]
+    lines += [f"  '{op}'" for op in symmetry.operations_as_xyz(model.space_group, model.hall_number)]
     lines += [
         "loop_",
         "_atom_site_label",
@@ -274,7 +422,10 @@ def write_cif(model, name: Optional[str] = None) -> str:
         "_atom_site_occupancy",
     ]
     counters: dict[str, int] = {}
-    wrapped = geometry.wrap_fractional(model.frac_positions)
+    # The atoms of the asymmetric unit as generated: a rounded special position
+    # is written exactly, so that other programs do not multiply it.
+    display = model.generated()
+    wrapped = geometry.wrap_fractional(display.frac[display.op_index == 0])
     for element, site in zip(model.elements, wrapped):
         counters[element] = counters.get(element, 0) + 1
         lines.append(

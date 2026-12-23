@@ -18,16 +18,16 @@ from typing import Optional
 
 import numpy as np
 
-from . import geometry
+from . import geometry, host, symmetry
 from .model import EditorModel
 
 FORMAT = 1
-POSITION_TOLERANCE = 1e-3  # Angstrom
+POSITION_TOLERANCE = host.POSITION_TOLERANCE
 
 
 def state_from_model(model: EditorModel) -> dict:
     """A JSON-serializable record of the editor model."""
-    return {
+    state = {
         "format": FORMAT,
         "name": model.name,
         "space_group": int(model.space_group),
@@ -38,6 +38,9 @@ def state_from_model(model: EditorModel) -> dict:
         "frac": [[float(v) for v in row] for row in model.frac_positions],
         "bonds": [[int(i), int(j), int(order)] for i, j, order in model.bonds],
     }
+    if model.hall_number is not None:  # not the standard setting of the group
+        state["hall_number"] = int(model.hall_number)
+    return state
 
 
 def model_from_state(state) -> Optional[EditorModel]:
@@ -69,6 +72,7 @@ def model_from_state(state) -> Optional[EditorModel]:
             cell=cell,
             space_group=int(state.get("space_group", 1)),
             name=str(state.get("name", "structure")),
+            hall_number=state.get("hall_number"),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -84,14 +88,41 @@ def match(state, mol) -> tuple[Optional[str], Optional[EditorModel]]:
         positions = np.asarray(mol.GetConformer().GetPositions(), dtype=float)
     except Exception:
         return None, None
-    try:
-        display = model.generated()
-    except Exception:
-        return None, None
-    if list(display.elements) != symbols:
-        return None, None
-    if len(positions) == len(display.cart) and np.allclose(
-        positions, display.cart, atol=POSITION_TOLERANCE
-    ):
-        return "full", model
-    return "cell", model
+    # Versions up to 0.5.5 kept the images of a rounded special position apart;
+    # the second try knows the molecule of such a project again.
+    kind = None
+    for tol in (symmetry.MERGE_TOLERANCE, 1e-4):
+        try:
+            display = model.generated(tol)
+        except Exception:
+            return None, None
+        if list(display.elements) != symbols:
+            continue
+        kind = "cell"
+        # The same up to whole cells: older projects hold wrapped atoms.
+        shift = geometry.cartesian_to_fractional(positions - display.cart, model.cell)
+        shift = geometry.fractional_to_cartesian(shift - np.round(shift), model.cell)
+        if np.abs(shift).max() < POSITION_TOLERANCE:
+            return "full", model
+    return kind, model if kind else None
+
+
+def match_snapshot(mol, snapshots) -> Optional[dict]:
+    """The editor state *mol* shows, or None.
+
+    MoleditPy's own undo brings back a molecule the editor made earlier; the
+    state knows its cell and space group, which the molecule may have lost.
+    """
+    cell = host.cell_from_property(mol)
+    bonds = host.structure_of(mol).bonds
+    for snap in snapshots:
+        if cell is not None and not np.allclose(cell, snap["cell"], atol=1e-4):
+            continue
+        model = EditorModel()
+        model.restore(snap)
+        if len(model) == 0 or match(state_from_model(model), mol)[0] != "full":
+            continue
+        # No bonds at all is the editor's own display copy.
+        if not bonds or bonds == sorted(model.display_bonds()):
+            return snap
+    return None

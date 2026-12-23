@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.5.6 — 2026-12-23
+
+- **Wrong results, 0.5.5 and earlier: a CIF in another setting than the standard
+  one was expanded with the wrong symmetry operations.** The file's own
+  operations were ignored when it had a space-group number, so a `P 21/n` file
+  was built with the operations of `P 21/c`. The same went for `P 21/a`,
+  `I 2/a`, `P b n m`, origin choice 1 and rhombohedral axes. Without a number,
+  such a file opened with only its asymmetric unit, in P 1. The operations in
+  the file are used now, and the setting is kept in the cell constraints, the
+  saved CIF and the project. **Load these CIFs again, and redo the files
+  exported or saved from them.**
+- **Wrong results, 0.5.5 and earlier: atoms at 1/3, 2/3 written with four digits
+  or fewer (0.3333, 0.6667) were tripled**, and sites like (x, 2x) could be
+  doubled: Mg, ZnO, h-BN, MoS2 and graphite had too many atoms and too high a
+  density. Images of one atom closer than 0.05 Å are one site now, put exactly
+  on the special position. **Load these CIFs again, and redo the files exported
+  from them.**
+- **The editor no longer puts its old structure over a molecule that was
+  optimized, edited or replaced in MoleditPy.** It loads the changed molecule
+  instead, as one undo step.
+- **Molecules are no longer cut at the cell boundary.** Atoms were always wrapped
+  into the cell, so Complete Molecule had no visible effect, and just opening
+  the panel could break a molecule with a heavy atom at one end. Complete
+  Molecule also finds the pieces of a molecule loaded from a file. Exported
+  files still hold wrapped positions.
+- A CIF whose symmetry operations are of no known setting opens as the full cell
+  in P 1, a file without operations says which group was used, and an unreadable
+  operation is an error instead of being left out. With several structures in one
+  file, the last one is loaded without the symmetry of the others.
+
 ## 0.5.5 — 2026-12-14
 
 - Metadata release: normalised `CITATION.cff` (Hiromichi Yokoyama as the sole author) so Zenodo archives the release with the correct creator. No functional changes.

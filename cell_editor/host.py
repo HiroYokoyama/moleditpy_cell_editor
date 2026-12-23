@@ -8,7 +8,7 @@ periodicity, the convention shared with the other MoleditPy cell tools.
 from __future__ import annotations
 
 import json
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import numpy as np
 from rdkit import Chem
@@ -17,6 +17,7 @@ from . import geometry
 from .model import EditorModel
 
 CELL_PROPERTY = "moleditpy_cell"
+POSITION_TOLERANCE = 1e-3  # Angstrom
 
 _BOND_ORDERS = {
     Chem.BondType.SINGLE: 1,
@@ -99,8 +100,49 @@ def model_from_mol(mol) -> EditorModel:
             (params["a"], params["b"], params["c"]),
             (params["alpha"], params["beta"], params["gamma"]),
         )
-        model.shift_into_cell()
+        # The middle of the box the cell was fitted to, not the centre of mass:
+        # with a heavy atom at one end the other end would stick out.
+        reach = radii[:, None]
+        low = (model.positions - reach)[model.positions.argmin(axis=0), range(3)]
+        high = (model.positions + reach)[model.positions.argmax(axis=0), range(3)]
+        model.translate(None, model.cell.sum(axis=0) / 2.0 - (low + high) / 2.0)
     return model
+
+
+class HostStructure(NamedTuple):
+    """What the editor handed to MoleditPy, to notice when it changes there."""
+
+    symbols: list
+    positions: np.ndarray
+    bonds: list
+    cell: Optional[np.ndarray]
+
+    def same_as(self, other: "HostStructure") -> bool:
+        if self.symbols != other.symbols or self.bonds != other.bonds:
+            return False
+        if self.positions.size and np.abs(self.positions - other.positions).max() > POSITION_TOLERANCE:
+            return False
+        # MoleditPy's own undo loses the cell record; that alone is no change.
+        return self.cell is None or other.cell is None or np.allclose(self.cell, other.cell, atol=1e-4)
+
+
+def structure_of(mol) -> HostStructure:
+    count = mol.GetNumAtoms()
+    positions = mol.GetConformer().GetPositions() if mol.GetNumConformers() else np.zeros((count, 3))
+    bonds = sorted(
+        (
+            min(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
+            max(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
+            _BOND_ORDERS.get(b.GetBondType(), 1),
+        )
+        for b in mol.GetBonds()
+    )
+    return HostStructure(
+        [atom.GetSymbol() for atom in mol.GetAtoms()],
+        np.array(positions, dtype=float).reshape(-1, 3),
+        bonds,
+        cell_from_property(mol),
+    )
 
 
 def without_bonds(mol):
