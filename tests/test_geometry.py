@@ -99,3 +99,29 @@ def test_element_helpers():
     assert not geometry.is_valid_element("Xx")
     assert geometry.vdw_radius("C") == pytest.approx(1.7)
     assert geometry.atomic_number("O") == 8
+
+
+def test_bond_search_finds_the_same_pairs_as_comparing_all():
+    rng = np.random.default_rng(1)
+    symbols = [("C", "H", "O", "Cs")[i % 4] for i in range(240)]
+    positions = rng.uniform(-7.0, 7.0, (240, 3))
+    positions[5] = positions[4]  # two atoms on one point are not bonded
+    radii = [geometry.covalent_radius(s) for s in symbols]
+    wanted = [
+        (i, j, 1)
+        for i in range(240)
+        for j in range(i + 1, 240)
+        if 1e-6 < np.linalg.norm(positions[i] - positions[j]) < 1.15 * (radii[i] + radii[j])
+    ]
+    assert wanted and geometry.detect_bonds(positions, symbols) == wanted
+    assert geometry.detect_bonds(np.zeros((0, 3)), []) == []
+
+
+def test_bond_search_of_a_large_cell_is_fast():
+    import time
+
+    grid = np.array(np.meshgrid(*[np.arange(20)] * 3)).reshape(3, -1).T * 2.5
+    start = time.perf_counter()
+    bonds = geometry.detect_bonds(grid, ["Fe"] * len(grid))
+    assert len(bonds) == 3 * 20 * 20 * 19
+    assert time.perf_counter() - start < 5.0  # comparing all pairs takes over a minute

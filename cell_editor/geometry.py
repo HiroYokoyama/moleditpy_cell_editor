@@ -240,34 +240,69 @@ def bonded_to(index: int, positions, radii, mult: float = 1.15, cell=None) -> np
     return (distance > 1e-6) & (distance < mult * (radii + radii[index]))
 
 
-def molecules(positions, symbols, mult: float = 1.15) -> list[list[int]]:
-    """Index lists of the atoms connected by bonding distances, as the atoms stand."""
+def bonded_pairs(positions, symbols, mult: float = 1.15) -> np.ndarray:
+    """Index pairs (i < j, sorted) closer than mult * (covalent radii sum).
+
+    Atoms are binned into boxes as wide as the longest bond, so that only
+    neighbouring boxes are compared.
+    """
     positions = np.asarray(positions, dtype=float).reshape(-1, 3)
     radii = np.array([covalent_radius(symbol) for symbol in symbols])
-    free = np.ones(len(positions), dtype=bool)
+    rows = np.nonzero(np.isfinite(positions).all(axis=1))[0]
+    if len(rows) < 2:
+        return np.zeros((0, 2), dtype=int)
+    points = positions[rows]
+    width = max(mult * 2.0 * float(radii.max()), 1e-3)
+    boxes = np.floor((points - points.min(axis=0)) / width).astype(np.int64) + 1
+    # Only the order of the occupied boxes matters, which keeps the keys small.
+    size = boxes.max(axis=0) + 2
+    strides = np.array([size[1] * size[2], size[2], 1], dtype=np.int64)
+    keys = boxes @ strides
+    order = np.argsort(keys, kind="stable")
+    ordered = keys[order]
+    found = []
+    for a in (-1, 0, 1):
+        for b in (-1, 0, 1):
+            for c in (-1, 0, 1):
+                wanted = keys + np.array([a, b, c], dtype=np.int64) @ strides
+                low = np.searchsorted(ordered, wanted, "left")
+                count = np.searchsorted(ordered, wanted, "right") - low
+                first = np.repeat(np.arange(len(points)), count)
+                step = np.arange(len(first)) - np.repeat(np.cumsum(count) - count, count)
+                second = order[np.repeat(low, count) + step]
+                keep = first < second
+                first, second = first[keep], second[keep]
+                distance = np.linalg.norm(points[first] - points[second], axis=1)
+                limit = mult * (radii[rows[first]] + radii[rows[second]])
+                near = (distance > 1e-6) & (distance < limit)
+                found.append(np.column_stack([rows[first[near]], rows[second[near]]]))
+    pairs = np.concatenate(found)
+    return pairs[np.lexsort((pairs[:, 1], pairs[:, 0]))]
+
+
+def molecules(positions, symbols, mult: float = 1.15) -> list[list[int]]:
+    """Index lists of the atoms connected by bonding distances, as the atoms stand."""
+    symbols = list(symbols)
+    graph: list[list[int]] = [[] for _ in symbols]
+    for i, j in bonded_pairs(positions, symbols, mult).tolist():
+        graph[i].append(j)
+        graph[j].append(i)
+    free = [True] * len(symbols)
     found: list[list[int]] = []
-    for start in range(len(positions)):
+    for start in range(len(symbols)):
         if not free[start]:
             continue
         free[start] = False
         members = [start]
         for index in members:  # grows while it is walked
-            for other in np.nonzero(bonded_to(index, positions, radii, mult) & free)[0]:
-                free[other] = False
-                members.append(int(other))
+            for other in graph[index]:
+                if free[other]:
+                    free[other] = False
+                    members.append(other)
         found.append(members)
     return found
 
 
 def detect_bonds(positions, symbols, mult: float = 1.15) -> list[tuple[int, int, int]]:
     """Distance-based bonds: pairs closer than mult * (covalent radii sum)."""
-    positions = np.asarray(positions, dtype=float)
-    radii = np.array([covalent_radius(symbol) for symbol in symbols])
-    bonds: list[tuple[int, int, int]] = []
-    count = len(positions)
-    for i in range(count):
-        for j in range(i + 1, count):
-            distance = float(np.linalg.norm(positions[i] - positions[j]))
-            if 1e-6 < distance < mult * (radii[i] + radii[j]):
-                bonds.append((i, j, 1))
-    return bonds
+    return [(i, j, 1) for i, j in bonded_pairs(positions, symbols, mult).tolist()]
