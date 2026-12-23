@@ -103,8 +103,9 @@ MoleditPy the bonded structure.
 ## Features
 
 - **Cell editing** — set a/b/c and alpha/beta/gamma directly; changing the
-  cell keeps the atoms where they stand in Cartesian space, or moves them with
-  the cell if "Move atoms with the cell" is ticked. Auto-fit shrinks
+  cell moves the atoms with it if "Move atoms with the cell" is ticked, which
+  is the default in every space group but P 1. Otherwise the atoms stay where
+  they stand in Cartesian space. Auto-fit shrinks
   or grows the cell to the smallest size containing the atoms (van der Waals
   aware, angles preserved).
 - **Space groups** — all 230 groups from spglib's database. The editor holds

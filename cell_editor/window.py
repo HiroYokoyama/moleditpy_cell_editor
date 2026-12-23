@@ -278,8 +278,12 @@ class CellEditorPanel(QWidget):
         self.keep_fractional_checkbox = QCheckBox("Move atoms with the cell")
         self.keep_fractional_checkbox.setToolTip(
             "Keep the fractional coordinates when Apply or a space group changes the cell,\n"
-            "as for a lattice scan. Off: the atoms keep their Cartesian positions."
+            "as for a lattice scan. Off: the atoms keep their Cartesian positions.\n"
+            "On by default in every space group but P 1, where atoms would leave\n"
+            "their special positions."
         )
+        self._keep_fractional_chosen = False
+        self.keep_fractional_checkbox.clicked.connect(self._on_keep_fractional_clicked)
         cell.addWidget(self.keep_fractional_checkbox)
         self._button_grid(cell, [self.apply_cell_button, self.optimize_button])
         self.summary_label = QLabel("")
@@ -1026,6 +1030,7 @@ class CellEditorPanel(QWidget):
     def _sync_group_combo(self) -> None:
         if self.model is None:
             return
+        self._sync_keep_fractional()
         for row in range(self.group_combo.count()):
             if self.group_combo.itemData(row) == self.model.space_group:
                 with QSignalBlocker(self.group_combo):
@@ -1058,6 +1063,7 @@ class CellEditorPanel(QWidget):
         with self.model.edit():
             self.model.set_space_group(int(number), self._keeps_fractional())
         self._selection_au = []
+        self._sync_keep_fractional()
         self._sync_cell_spinboxes()
         self._build_ops_list()
         self._finish_edit()
@@ -1161,6 +1167,14 @@ class CellEditorPanel(QWidget):
                 self._warn_of_changed_count(count)
         except Exception as exc:
             QMessageBox.critical(self, "Cell Error", f"Invalid cell parameters:\n{exc}")
+
+    def _on_keep_fractional_clicked(self, _checked=False) -> None:
+        self._keep_fractional_chosen = True
+
+    def _sync_keep_fractional(self) -> None:
+        """Default for the space group, until the user clicks the box."""
+        if not self._keep_fractional_chosen:
+            self.keep_fractional_checkbox.setChecked(self.model.space_group != 1)
 
     def _keeps_fractional(self) -> bool:
         return self.keep_fractional_checkbox.isChecked()

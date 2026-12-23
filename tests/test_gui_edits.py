@@ -88,6 +88,31 @@ def test_changed_atom_count_is_reported_and_avoidable(rig):
         assert ("instead of 8" in panel.info_label.text()) is not with_cell
 
 
+def test_atoms_move_with_the_cell_by_default_above_p1(rig):
+    pytest.importorskip("spglib")
+    context, panel = rig
+    box = panel.keep_fractional_checkbox
+
+    def salt(group):
+        return EditorModel(
+            ["Na", "Cl"], [[0.0, 0.0, 0.0], [2.82, 2.82, 2.82]], cell=np.eye(3) * 5.64, space_group=group
+        )
+
+    panel.set_model(salt(1))
+    assert not box.isChecked()
+    panel.set_model(salt(225))
+    assert box.isChecked()
+    panel.param_inputs["a"].setValue(5.70)
+    panel.apply_cell_parameters()
+    assert context.current_molecule.GetNumAtoms() == 8
+    panel._on_group_activated(0)  # P 1
+    assert not box.isChecked()
+    box.click()
+    box.click()  # chosen by the user: no longer changed
+    panel.set_model(salt(225))
+    assert not box.isChecked()
+
+
 @pytest.mark.parametrize("change", ["remove", "undo", "load", "new document"])
 def test_dialogs_with_old_atom_numbers_are_closed(rig, change):
     _context, panel = rig
