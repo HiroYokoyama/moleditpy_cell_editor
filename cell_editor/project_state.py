@@ -89,9 +89,10 @@ def match(state, mol) -> tuple[Optional[str], Optional[EditorModel]]:
     except Exception:
         return None, None
     # Versions up to 0.5.5 kept the images of a rounded special position apart;
-    # the second try knows the molecule of such a project again.
+    # the other tries know the molecule of such a project again (their limit was
+    # 1e-5 of the cell, which 0.33333 meets in some cells and misses in others).
     kind = None
-    for tol in (symmetry.MERGE_TOLERANCE, 1e-4):
+    for tol in (symmetry.MERGE_TOLERANCE, 1e-4, 1e-6):
         try:
             display = model.generated(tol)
         except Exception:

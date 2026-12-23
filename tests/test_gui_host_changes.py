@@ -134,6 +134,22 @@ def test_the_next_edit_does_not_undo_the_change(app):  # noqa: F811
         close(panel)
 
 
+def test_a_charge_set_in_moleditpy_survives_the_next_edit(app):  # noqa: F811
+    context, _mw, _plotter = make_rig(make_water_mol(cell=BOX))
+    panel = make_panel(context)
+    try:
+        charged = Chem.Mol(context.current_molecule)
+        charged.GetAtomWithIdx(0).SetFormalCharge(1)
+        context.current_molecule = charged  # the same atoms, places and bonds
+        panel.show_bonds_checkbox.setChecked(False)
+        panel.show_bonds_checkbox.setChecked(True)
+        panel.wrap_atoms()
+        assert context.current_molecule.GetAtomWithIdx(0).GetFormalCharge() == 1
+        assert "changed in MoleditPy" not in panel.info_label.text()
+    finally:
+        close(panel)
+
+
 def test_the_pointer_entering_the_panel_loads_the_change(app):  # noqa: F811
     context, _mw, _plotter = make_rig(make_water_mol(cell=BOX))
     panel = make_panel(context)

@@ -686,15 +686,18 @@ class CellEditorPanel(QWidget):
 
     def _sync_from_host(self) -> bool:
         """Take over a molecule that was changed in MoleditPy; True if it was."""
-        if (
-            not self._active
-            or self.model is None
-            or self._drag_session is not None
-            or not self._host_changed()
-        ):
+        if not self._active or self.model is None or self._drag_session is not None:
             return False
-        self._take_host_structure()
-        return True
+        if self._host_changed():
+            self._take_host_structure()
+            return True
+        # A charge or another property may have been set there on the same
+        # structure; the next molecule is copied from the one that has it. A
+        # display copy without the bonds is no source.
+        mol, source = self.scene.current_molecule(), self._source_mol
+        if None not in (mol, source, self._host_seen) and mol.GetNumBonds() == source.GetNumBonds():
+            self._source_mol = mol
+        return False
 
     def _take_host_structure(self) -> None:
         """Replace the editor's structure by MoleditPy's molecule, as one undo step."""

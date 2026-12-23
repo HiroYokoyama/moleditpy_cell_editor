@@ -19,7 +19,8 @@
   from them.**
 - **The editor no longer puts its old structure over a molecule that was
   optimized, edited or replaced in MoleditPy.** It loads the changed molecule
-  instead, as one undo step.
+  instead, as one undo step. A charge set there on an unchanged structure is
+  kept too.
 - **Molecules are no longer cut at the cell boundary.** Atoms were always wrapped
   into the cell, so Complete Molecule had no visible effect, and just opening
   the panel could break a molecule with a heavy atom at one end. Complete

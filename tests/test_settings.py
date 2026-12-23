@@ -235,10 +235,11 @@ def test_close_atoms_of_a_disordered_site_stay():
 
 
 @needs_spglib
-def test_project_saved_with_tripled_atoms_is_recognised():
+@pytest.mark.parametrize("third, two_thirds", [(0.3333, 0.6667), (0.33333, 0.66667)])
+def test_project_saved_with_tripled_atoms_is_recognised(third, two_thirds):
     cell = geometry.cellpar_to_cell((3.209, 3.209, 5.211), (90, 90, 120))
-    model = EditorModel(["Mg"], np.array([[0.3333, 0.6667, 0.25]]) @ cell, cell=cell, space_group=194)
-    old = model.generated(1e-4)
+    model = EditorModel(["Mg"], np.array([[third, two_thirds, 0.25]]) @ cell, cell=cell, space_group=194)
+    old = model.generated(1e-6)
     assert len(old.elements) == 6
     mol = host.mol_from_model(EditorModel(old.elements, geometry.wrap_fractional(old.frac) @ cell, cell=cell))
     kind, back = project_state.match(project_state.state_from_model(model), mol)
