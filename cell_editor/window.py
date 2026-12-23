@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import builder, cif_io, elements3d, geometry, host, symmetry
+from . import builder, cif_io, elements3d, geometry, host, project_state, symmetry
 from .build_tab import BuildTab
 from .dialogs import DeleteDialog, FitDialog, GroupOperationDialog, GroupPickingDialog
 from .model import DragSession, EditorModel
@@ -99,6 +99,10 @@ class CellEditorPanel(QWidget):
         self.context = context
         self.model: EditorModel | None = None
         self._source_mol = None
+        #: MoleditPy's molecule as the editor last handed it over (host.HostStructure).
+        self._host_seen = None
+        self._fit_dialog = self._delete_dialog = None
+        self._group_pick_dialog = self._group_op_dialog = None
         self.picking_callback = None
         self.show_atom_indices = False
         self._selection_au: list[int] = []
@@ -582,6 +586,7 @@ class CellEditorPanel(QWidget):
     def set_model(self, model: EditorModel, source_mol=None) -> None:
         self.model = model
         self._source_mol = source_mol
+        self._remember_host(source_mol)
         self.picking_callback = None
         self._selection_au = []
         self._op_highlight = None
@@ -597,7 +602,8 @@ class CellEditorPanel(QWidget):
         """Sync the panel with its visibility in the host window.
 
         Becoming visible minimizes the host's 2D editor, installs the
-        plotter event filter and pushes the structure to the host view.
+        plotter event filter and pushes the structure to the host view, or
+        takes the host's molecule when that has changed in the meantime.
         Hiding removes the filter and every
         overlay actor; if a supercell was on display, the unit cell is
         pushed back first so the host is never left holding the tiled
@@ -633,18 +639,108 @@ class CellEditorPanel(QWidget):
             self._current_display = display
             self.scene.set_display(display.elements, display.cart, self.model.cell)
             self.scene.write_positions(display.cart)
+            self._remember_host(self.scene.current_molecule())
             self._drag_atom = None
             self._drag_moved = False
         self._pending_pick = None
         self._remove_filter()
         self.scene.set_enabled(False)
-        if self.model is not None and (self._supercell_active() or not self._bonds_shown()):
+        if (
+            self.model is not None
+            and (self._supercell_active() or not self._bonds_shown())
+            and not self._host_changed()
+        ):
             display = self.model.generated()
             mol = host.mol_from_model(self.model, source_mol=self._source_mol)
             self._source_mol = mol
             self._current_display = display
             self.scene.push_structure(mol, display.elements, display.cart, self.model.cell)
+            self._remember_host(mol)
         self.scene.clear_overlays()
+
+    # -- changes made in MoleditPy itself ------------------------------------
+
+    def enterEvent(self, event) -> None:
+        # The pointer comes back from the rest of MoleditPy, where the
+        # molecule may have been optimized or edited.
+        super().enterEvent(event)
+        self._sync_from_host()
+
+    def _remember_host(self, mol) -> None:
+        """Note the molecule MoleditPy holds now, as the one the editor knows."""
+        try:
+            self._host_seen = None if mol is None else host.structure_of(mol)
+        except Exception:
+            self._host_seen = None
+
+    def _host_changed(self) -> bool:
+        """True when MoleditPy's molecule is no longer the one the editor handed over."""
+        seen = self._host_seen
+        mol = self.scene.current_molecule()
+        if seen is None or mol is None:
+            return False
+        try:
+            return not host.structure_of(mol).same_as(seen)
+        except Exception:
+            return False
+
+    def _sync_from_host(self) -> bool:
+        """Take over a molecule that was changed in MoleditPy; True if it was."""
+        if not self._active or self.model is None or self._drag_session is not None:
+            return False
+        if self._host_changed():
+            self._take_host_structure()
+            return True
+        # A charge or another property may have been set there on the same
+        # structure; the next molecule is copied from the one that has it. A
+        # display copy without the bonds is no source.
+        mol, source = self.scene.current_molecule(), self._source_mol
+        if None not in (mol, source, self._host_seen) and mol.GetNumBonds() == source.GetNumBonds():
+            self._source_mol = mol
+        return False
+
+    def _take_host_structure(self) -> None:
+        """Replace the editor's structure by MoleditPy's molecule, as one undo step."""
+        mol = self.scene.current_molecule()
+        seen, model = self._host_seen, self.model
+        found = project_state.match_snapshot(mol, model.snapshots())
+        if found is None:
+            moved = host.cell_from_property(mol) is None and seen.cell is not None and (
+                host.structure_of(mol).symbols == seen.symbols
+            )
+            if moved:  # the same atoms, but the cell record got lost on the way
+                mol.SetProp(host.CELL_PROPERTY, host.cell_property_value(seen.cell))
+            loaded = host.model_from_mol(mol)
+            if not loaded.bonds and not self._bonds_shown():
+                # MoleditPy holds the display copy without bonds.
+                if model.space_group == 1 and loaded.elements == model.elements:
+                    loaded.bonds = list(model.bonds)
+                else:
+                    loaded.detect_bonds()
+            if loaded.elements == model.elements:
+                loaded.name = model.name
+            found = loaded.snapshot()
+        elif host.cell_from_property(mol) is None:
+            mol.SetProp(host.CELL_PROPERTY, host.cell_property_value(found["cell"]))
+        model.push_undo()
+        model.restore(found)
+        if self._bonds_shown():
+            self._source_mol = mol
+        with QSignalBlocker(self.supercell_checkbox):
+            self.supercell_checkbox.setChecked(False)
+        self.apply_supercell_button.setEnabled(False)
+        for dialog in (self._fit_dialog, self._delete_dialog, self._group_pick_dialog, self._group_op_dialog):
+            if dialog is not None:
+                dialog.close()  # its atom numbers belong to the old structure
+        self._remember_host(mol)
+        # With a cell the molecule in MoleditPy is already what the editor
+        # shows; without one it is centred in a new cell and handed back.
+        self._after_restore(push=host.cell_from_property(mol) is None)
+        group = "" if model.space_group != 1 else ", in P 1"
+        self.info_label.setText(
+            f"The molecule was changed in MoleditPy; the editor has loaded it{group}. "
+            "Undo brings back the editor's structure."
+        )
 
     def _minimize_host_2d_editor(self) -> None:
         if self.context is None:
@@ -687,6 +783,7 @@ class CellEditorPanel(QWidget):
         """Drop the structure (MoleditPy started a new document)."""
         self.model = None
         self._source_mol = None
+        self._host_seen = None
         self._current_display = None
         self._selection_au = []
         self._edit_selected_idx = None
@@ -707,8 +804,10 @@ class CellEditorPanel(QWidget):
     def apply_to_host(self) -> None:
         if self.context is None or self.model is None:
             return
+        self._sync_from_host()
         mol = host.mol_from_model(self.model, source_mol=self._source_mol)
         self.context.current_molecule = mol
+        self._remember_host(mol)
         self._source_mol = mol
         if not self._bonds_shown():
             with QSignalBlocker(self.show_bonds_checkbox):
@@ -744,12 +843,14 @@ class CellEditorPanel(QWidget):
     def _repeats(self) -> tuple[int, int, int]:
         return tuple(int(self.supercell_spinboxes[axis].value()) for axis in ("a", "b", "c"))
 
-    def redraw(self, force_reset: bool = False) -> None:
+    def redraw(self, force_reset: bool = False, push: bool = True) -> None:
         # The host owns the camera now; force_reset is accepted for the
         # call sites that used to reframe the plugin's own view and is
         # otherwise ignored.
         if self.model is None:
             return
+        if push and self._sync_from_host():
+            return  # never write over a molecule changed in MoleditPy
         if self._supercell_active():
             elements, cart, _bonds = self.model.supercell(self._repeats())
             self._current_display = None
@@ -760,13 +861,15 @@ class CellEditorPanel(QWidget):
         self.scene.set_labels_enabled(
             self.show_atom_indices and not self._supercell_active()
         )
-        if self._active:
+        if self._active and push:
             if self._supercell_active():
                 mol = host.mol_from_supercell(self.model, self._repeats())
             else:
                 mol = host.mol_from_model(self.model, source_mol=self._source_mol)
             self._source_mol = mol
-            self.scene.push_structure(self._shown(mol), elements, cart, self.model.cell)
+            shown = self._shown(mol)
+            self.scene.push_structure(shown, elements, cart, self.model.cell)
+            self._remember_host(shown)
         else:
             self.scene.set_display(elements, cart, self.model.cell)
         self._refresh_highlights()
@@ -840,7 +943,7 @@ class CellEditorPanel(QWidget):
         if not self.elements_master.isChecked() or self._supercell_active():
             self.scene.clear_symmetry_elements()
             return
-        elements = elements3d.elements_for_group(self.model.space_group)
+        elements = elements3d.elements_for_group(self.model.space_group, self.model.hall_number)
         filtered = []
         for element in elements:
             if isinstance(element, elements3d.PlaneElement) and self.elements_planes.isChecked():
@@ -867,14 +970,18 @@ class CellEditorPanel(QWidget):
     def _build_ops_list(self) -> None:
         if self.model is None:
             return
-        ops = symmetry.operations_as_xyz(self.model.space_group)
+        ops = symmetry.operations_as_xyz(self.model.space_group, self.model.hall_number)
         with QSignalBlocker(self.ops_list):
             self.ops_list.clear()
             for index, text in enumerate(ops):
                 suffix = " (identity)" if index == 0 else ""
                 self.ops_list.addItem(f"{index + 1}. {text}{suffix}")
             self.ops_list.setCurrentRow(-1)
-        self.ops_header.setText(f"Symmetry operations: {len(ops)}")
+        header = f"Symmetry operations: {len(ops)}"
+        if self.model.hall_number is not None:
+            info = symmetry.info_for(self.model.space_group, self.model.hall_number)
+            header += f", in the setting {info.full_symbol}"
+        self.ops_header.setText(header)
         self._op_highlight = None
 
     def _on_group_activated(self, row: int) -> None:
@@ -903,7 +1010,7 @@ class CellEditorPanel(QWidget):
             return
         op_index = int(display.op_index[gen_index])
         source = int(display.source[gen_index])
-        ops = symmetry.operations_as_xyz(self.model.space_group)
+        ops = symmetry.operations_as_xyz(self.model.space_group, self.model.hall_number)
         self.info_label.setText(
             f"Atom {gen_index} ({display.elements[gen_index]}) - generated by operation "
             f"{op_index + 1}: {ops[op_index]} from asymmetric-unit atom {source}."
@@ -940,7 +1047,7 @@ class CellEditorPanel(QWidget):
     def _apply_spinbox_constraints(self) -> None:
         if self.model is None:
             return
-        rules = symmetry.constraints(self.model.space_group)
+        rules = symmetry.constraints(self.model.space_group, self.model.hall_number)
         angle_names = ("alpha", "beta", "gamma")
         for i, fixed in enumerate(rules["angle_fixed"]):
             sb = self.param_inputs[angle_names[i]]
@@ -963,13 +1070,13 @@ class CellEditorPanel(QWidget):
     def _on_length_changed(self, name: str) -> None:
         if self.model is None:
             return
-        rules = symmetry.constraints(self.model.space_group)
+        rules = symmetry.constraints(self.model.space_group, self.model.hall_number)
         self._mirror_equal(("a", "b", "c"), rules["length_groups"], name)
 
     def _on_angle_changed(self, name: str) -> None:
         if self.model is None:
             return
-        rules = symmetry.constraints(self.model.space_group)
+        rules = symmetry.constraints(self.model.space_group, self.model.hall_number)
         self._mirror_equal(("alpha", "beta", "gamma"), rules["angle_groups"], name)
 
     def _spinbox_params(self):
@@ -1044,8 +1151,10 @@ class CellEditorPanel(QWidget):
                 cell=cell,
                 space_group=data["space_group"],
                 name=data["name"],
+                hall_number=data["hall_number"],
             )
             self.set_model(model)
+            self.info_label.setText(data["note"])
         except Exception as exc:
             QMessageBox.critical(self, "Error", f"Failed to load file:\n{exc}")
 
@@ -1076,6 +1185,7 @@ class CellEditorPanel(QWidget):
         if self.model is None or len(self.model) == 0:
             QMessageBox.warning(self, "Cell Editor", "No atoms to export.")
             return
+        self._sync_from_host()
         filters = ";;".join(label for label, _ext in self._EXPORT_FORMATS)
         file_name, chosen = QFileDialog.getSaveFileName(self, "Export Full Cell", self.model.name, filters)
         if not file_name:
@@ -1084,6 +1194,7 @@ class CellEditorPanel(QWidget):
         if not os.path.splitext(file_name)[1]:
             file_name += ext
         frac, elements = self.model.full_cell()
+        frac = geometry.wrap_fractional(frac)
         try:
             text = self.export_text(ext, frac, elements)
             with open(file_name, "w", encoding="utf-8") as handle:
@@ -1105,6 +1216,7 @@ class CellEditorPanel(QWidget):
         """Run a builder and load its structure as one undoable step."""
         if self.model is None:
             self.set_model(EditorModel(name="structure"))
+        self._sync_from_host()
         try:
             structure = make()
         except Exception as exc:
@@ -1127,6 +1239,7 @@ class CellEditorPanel(QWidget):
     def save_cif_file(self) -> None:
         if self.model is None:
             return
+        self._sync_from_host()
         file_name, _ = QFileDialog.getSaveFileName(
             self, "Save as CIF", "",
             "Crystallographic Information File (*.cif)",
@@ -1150,6 +1263,9 @@ class CellEditorPanel(QWidget):
         self.redo_button.setEnabled(self.model.can_redo)
 
     def _push_undo(self) -> None:
+        """Undo snapshot for the dialogs, whose atom numbers must still be right."""
+        if self._sync_from_host():
+            raise ValueError("The molecule was changed in MoleditPy and loaded again. Repeat the step.")
         if self.model is not None:
             self.model.push_undo()
             self._sync_undo_buttons()
@@ -1162,14 +1278,14 @@ class CellEditorPanel(QWidget):
         if self.model is not None and self.model.redo():
             self._after_restore()
 
-    def _after_restore(self) -> None:
+    def _after_restore(self, push: bool = True) -> None:
         self._selection_au = []
         self._edit_selected_idx = None
         self._sync_cell_spinboxes()
         self._sync_group_combo()
         self._build_ops_list()
         self._sync_undo_buttons()
-        self.redraw()
+        self.redraw(push=push)
 
     # ======================================================================
     # Tabs and supercell
@@ -1280,6 +1396,7 @@ class CellEditorPanel(QWidget):
         return pos.x() * scale, (height - pos.y()) * scale
 
     def _press_event(self, event) -> bool:
+        self._sync_from_host()
         if self.model is None or self._current_display is None:
             return False
         plotter = self.scene.plotter
@@ -1334,6 +1451,8 @@ class CellEditorPanel(QWidget):
             return True
         session.apply_delta(point - self._drag_start)
         display = self.model.generated()
+        if len(display.elements) != len(self._current_display.elements):
+            return True  # on or off a special position: drawn on release
         moved = np.nonzero(np.isin(display.source, np.array(session.indices)))[0]
         self.scene.update_positions(display.cart, moved)
         return True
@@ -1353,6 +1472,15 @@ class CellEditorPanel(QWidget):
         if self._drag_moved:
             session.commit()
             display = self.model.generated()
+            if len(display.elements) != len(self._current_display.elements):
+                # The atom reached or left a special position, so the cell
+                # holds another number of atoms. The positions in MoleditPy
+                # are those of the drag, not a change made there.
+                self._remember_host(self.scene.current_molecule())
+                self.redraw()
+            else:
+                self.scene.write_positions(display.cart)
+                self._remember_host(self.scene.current_molecule())
             self._current_display = display
             self.scene.set_display(display.elements, display.cart, self.model.cell)
             self.scene.finish_drag()
@@ -1381,6 +1509,7 @@ class CellEditorPanel(QWidget):
         self._current_display = display
         self.scene.set_display(display.elements, display.cart, self.model.cell)
         self.scene.write_positions(display.cart)
+        self._remember_host(self.scene.current_molecule())
         self.scene.finish_drag()
         self._drag_atom = None
         self._drag_moved = False

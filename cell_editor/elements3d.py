@@ -179,10 +179,10 @@ def elements_from_operations(rotations, translations) -> list[Element]:
     return [*axes.values(), *planes.values(), *centres.values(), *rotos.values()]
 
 
-def elements_for_group(number: int) -> list[Element]:
+def elements_for_group(number: int, hall: Optional[int] = None) -> list[Element]:
     from . import symmetry
 
-    rotations, translations = symmetry.operations_for(number)
+    rotations, translations = symmetry.operations_for(number, hall)
     return elements_from_operations(rotations, translations)
 
 

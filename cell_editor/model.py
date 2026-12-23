@@ -40,6 +40,7 @@ class EditorModel:
         cell=None,
         space_group: int = 1,
         name: str = "structure",
+        hall_number: Optional[int] = None,
     ):
         self.elements: list[str] = [geometry.normalize_symbol(e) for e in elements]
         count = len(self.elements)
@@ -53,6 +54,9 @@ class EditorModel:
             np.eye(3) * 10.0 if cell is None else np.asarray(cell, dtype=float).reshape(3, 3)
         )
         self.space_group = int(space_group)
+        #: spglib's Hall number when the group is not in its standard setting
+        #: (P 21/n, origin choice 1, rhombohedral axes), else None.
+        self.hall_number = symmetry.hall_setting(self.space_group, hall_number)
         self.name = str(name)
         self._undo: list[dict] = []
         self._redo: list[dict] = []
@@ -69,6 +73,7 @@ class EditorModel:
             "bonds": list(self.bonds),
             "cell": self.cell.copy(),
             "space_group": self.space_group,
+            "hall_number": self.hall_number,
             "name": self.name,
         }
 
@@ -78,6 +83,7 @@ class EditorModel:
         self.bonds = list(snap["bonds"])
         self.cell = np.array(snap["cell"], dtype=float)
         self.space_group = int(snap["space_group"])
+        self.hall_number = snap["hall_number"]
         self.name = str(snap["name"])
 
     def push_undo(self, snap: Optional[dict] = None) -> None:
@@ -100,6 +106,10 @@ class EditorModel:
         self.restore(self._redo.pop())
         return True
 
+    def snapshots(self) -> list[dict]:
+        """The states Undo and Redo can reach, the nearest ones first."""
+        return [*reversed(self._undo), *reversed(self._redo)]
+
     @property
     def can_undo(self) -> bool:
         return bool(self._undo)
@@ -119,8 +129,19 @@ class EditorModel:
     def cell_parameters(self) -> tuple[tuple[float, ...], tuple[float, ...]]:
         return geometry.cell_to_cellpar(self.cell)
 
-    def generated(self) -> DisplayCell:
-        gen = symmetry.generate(self.frac_positions, self.elements, self.space_group)
+    def generated(self, tol: float = symmetry.MERGE_TOLERANCE) -> DisplayCell:
+        """The full cell; images of one atom closer than *tol* (Angstrom) are one site.
+
+        The asymmetric unit is not wrapped into the cell, and the copies of a
+        molecule are not cut at its boundary.
+        """
+        molecules = None
+        if self.space_group != 1:
+            molecules = geometry.molecules(self.positions, self.elements)
+        gen = symmetry.generate(
+            self.frac_positions, self.elements, self.space_group,
+            tol=tol, cell=self.cell, hall=self.hall_number, molecules=molecules,
+        )
         cart = geometry.fractional_to_cartesian(gen.frac, self.cell) if len(gen.elements) else np.zeros((0, 3))
         return DisplayCell(
             frac=gen.frac,
@@ -176,9 +197,10 @@ class EditorModel:
         ]
         self.cell = lattice
         self.space_group = 1
+        self.hall_number = None
 
     def full_cell(self) -> tuple[np.ndarray, list]:
-        """(fractional positions, elements) of the generated full cell."""
+        """(fractional positions, elements) of the full cell as displayed, not wrapped."""
         display = self.generated()
         return display.frac, list(display.elements)
 
@@ -195,6 +217,7 @@ class EditorModel:
         )
         self.cell = cell
         self.space_group = int(structure.space_group)
+        self.hall_number = None
         self.bonds = []
         if len(self.elements):
             self.detect_bonds()
@@ -207,11 +230,14 @@ class EditorModel:
         The group's crystal-system constraints are applied to the requested
         parameters first.
         """
-        lengths, angles = symmetry.apply_constraints(self.space_group, lengths, angles)
+        lengths, angles = symmetry.apply_constraints(
+            self.space_group, lengths, angles, self.hall_number
+        )
         self.cell = geometry.cellpar_to_cell(lengths, angles)
 
     def set_space_group(self, number: int) -> None:
         self.space_group = int(number)
+        self.hall_number = None
         lengths, angles = self.cell_parameters()
         self.set_cell_parameters(lengths, angles)
 
@@ -338,11 +364,15 @@ class EditorModel:
 
         Each bonded neighbour is placed at its minimum-image position
         relative to an already-placed partner, walking every connected
-        component breadth-first.
+        component breadth-first.  Atoms are partners when they are bonded, or
+        within bonding distance across the boundary: a file gives the pieces
+        of a molecule without the bonds between them.
         """
         if len(self) == 0:
             return
         graph = self.adjacency(mult=1.15)
+        radii = np.array([geometry.covalent_radius(e) for e in self.elements])
+        start_positions = self.positions
         positions = self.positions.copy()
         visited = np.zeros(len(self), dtype=bool)
         for start in range(len(self)):
@@ -352,7 +382,8 @@ class EditorModel:
             queue = deque([start])
             while queue:
                 node = queue.popleft()
-                for neighbour in graph[node]:
+                across = geometry.bonded_to(node, self.positions, radii, cell=self.cell)
+                for neighbour in [*graph[node], *np.nonzero(across & ~visited)[0].tolist()]:
                     if visited[neighbour]:
                         continue
                     offset = geometry.min_image_cart_offset(
@@ -362,6 +393,17 @@ class EditorModel:
                     visited[neighbour] = True
                     queue.append(neighbour)
         self.positions = positions
+        if self.bonds:
+            # The bonds that ran across the boundary can be drawn now.
+            known = {(i, j) for i, j, _ in self.bonds}
+            for node in range(len(self)):
+                near = geometry.bonded_to(node, positions, radii)
+                near &= ~geometry.bonded_to(node, start_positions, radii)
+                self.bonds += [
+                    (node, int(other), 1)
+                    for other in np.nonzero(near)[0]
+                    if other > node and (node, int(other)) not in known
+                ]
 
     # -- rotate into cell ---------------------------------------------------------
 
