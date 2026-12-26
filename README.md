@@ -7,7 +7,7 @@ parameters, space-group symmetry, and direct manipulation of atoms, plus
 the builders a calculation needs: crystal prototypes, symmetry finding,
 primitive and Niggli cells, supercell matrices, surface slabs and vacuum, and
 export to VASP, Quantum ESPRESSO and extended XYZ.
-Version 0.5.7.
+Version 0.6.0.
 
 ![SrTiO3 perovskite shown as a 2 x 2 x 2 supercell: cell parameters, space group Pm-3m, formula, Z and density](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_cell_editor/main/img/main.png)
 
@@ -138,7 +138,7 @@ MoleditPy the bonded structure.
   cell-axis, Cartesian or two-atom manual rotation axes).
 - **Supercell display** — tile the cell na x nb x nc in the main view
   (display only; editing still acts on the unit cell). Hiding the panel
-  while a supercell is shown puts the unit cell back. **Apply Supercell
+  while a supercell is shown puts the unit cell back. **Apply
   as New Cell** commits the tiled structure as the new working cell
   instead: the tiled atoms become the asymmetric unit of the supercell
   lattice in P 1, as a single undoable step (refused above 10,000
