@@ -68,6 +68,8 @@ class EditorModel:
         self.atom_data: list[dict] = [dict(d) for d in atom_data] if atom_data else [{} for _ in self.elements]
         #: The periodic directions, kept for the cell record of a slab.
         self.pbc = tuple(bool(axis) for axis in pbc)
+        #: True while the bonds come from the distances alone, all as single.
+        self.orders_unknown = False
         self._undo: list[dict] = []
         self._redo: list[dict] = []
 
@@ -87,6 +89,7 @@ class EditorModel:
             "name": self.name,
             "atom_data": [dict(d) for d in self.atom_data],
             "pbc": self.pbc,
+            "orders_unknown": self.orders_unknown,
         }
 
     def restore(self, snap: dict) -> None:
@@ -99,6 +102,7 @@ class EditorModel:
         self.name = str(snap["name"])
         self.atom_data = [dict(d) for d in snap["atom_data"]]
         self.pbc = snap["pbc"]
+        self.orders_unknown = bool(snap.get("orders_unknown", False))
 
     @contextmanager
     def edit(self):
@@ -272,6 +276,7 @@ class EditorModel:
         self.pbc = (True, True, True)
         detected = geometry.detect_bonds(self.positions, self.elements)
         self.bonds = detected if source is None else self._with_orders(detected, source)
+        self.orders_unknown = self.orders_unknown or source is None
         return kept
 
     # -- cell and group -------------------------------------------------------
@@ -371,9 +376,12 @@ class EditorModel:
         self.bonds = [bond for bond in self.bonds if (bond[0], bond[1]) != key]
         if order > 0:
             self.bonds.append((key[0], key[1], int(order)))
+        if order > 1:  # the orders are being set by hand
+            self.orders_unknown = False
 
     def detect_bonds(self, mult: float = 1.15) -> None:
         self.bonds = geometry.detect_bonds(self.positions, self.elements, mult=mult)
+        self.orders_unknown = True
 
     def adjacency(self, mult: float = 1.2) -> dict[int, list[int]]:
         bonds = self.bonds if self.bonds else geometry.detect_bonds(self.positions, self.elements, mult=mult)

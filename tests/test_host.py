@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -167,3 +168,60 @@ def test_left_handed_record_becomes_right_handed():
     model = host.model_from_mol(_at([1.0, 2.0, 3.0], _record(lattice=lattice)))
     assert np.linalg.det(model.cell) > 0
     assert model.frac_positions[0] == pytest.approx([1 - 2 / 11, 1 - 1 / 10, 1 - 3 / 12])
+
+
+def _ethene():
+    from rdkit.Chem import AllChem
+
+    mol = Chem.AddHs(Chem.MolFromSmiles("C=C"))
+    AllChem.EmbedMolecule(mol, randomSeed=1)
+    return mol
+
+
+def _shared(mol, before=None, flag=False):
+    window = SimpleNamespace(is_xyz_derived=flag)
+    buttons = []
+    context = SimpleNamespace(
+        current_molecule=before,
+        get_main_window=lambda: window,
+        set_3d_features_enabled=lambda on: buttons.append((on, window.is_xyz_derived)),
+    )
+    host.share(context, mol)
+    assert context.current_molecule is mol
+    assert buttons == ([] if window.is_xyz_derived is flag else [(True, not flag)])
+    return window.is_xyz_derived
+
+
+def test_host_knows_when_bond_orders_are_unknown():
+    """MoleditPy must not optimize bonds that come from the distances alone."""
+    source = _ethene()
+    model = host.model_from_mol(source)
+    known = host.mol_from_model(model, source_mol=source)
+    assert _shared(known) is False
+    assert _shared(known, flag=True) is True  # set by another reader
+
+    model.push_undo()
+    model.detect_bonds()
+    detected = host.mol_from_model(model, source_mol=known)
+    assert _shared(detected) is True
+    assert _shared(host.mol_from_supercell(model, (2, 1, 1))) is True
+    assert host.model_from_mol(detected).orders_unknown is True
+    assert _shared(known, before=detected, flag=True) is False
+
+    model.set_bond(0, 1, 2)  # by hand
+    assert _shared(host.mol_from_model(model), before=detected, flag=True) is False
+
+
+def test_undo_brings_the_known_orders_back():
+    model = host.model_from_mol(_ethene())
+    model.push_undo()
+    model.detect_bonds()
+    assert model.orders_unknown
+    model.undo()
+    assert not model.orders_unknown
+
+
+def test_the_view_without_bonds_is_marked():
+    mol = _ethene()
+    assert _shared(host.without_bonds(mol)) is True
+    assert not mol.HasProp("_xyz_skip_checks")

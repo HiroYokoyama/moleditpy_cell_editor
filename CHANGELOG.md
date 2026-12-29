@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.1 — 2026-12-29
+
+### Fixed
+
+- MoleditPy now knows when a structure has no bond orders, only single bonds from the
+  distances: it no longer offers to optimize it with them, and its analysis takes the
+  properties from the atoms.
+
 ## 0.6.0 — 2026-12-24
 
 - "Move atoms with the cell" is on by default in every space group but P 1.

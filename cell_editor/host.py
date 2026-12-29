@@ -17,6 +17,8 @@ from . import geometry
 from .model import AROMATIC, EditorModel
 
 CELL_PROPERTY = "moleditpy_cell"
+#: The host's own mark of a molecule whose bonds come from the distances alone.
+UNKNOWN_BONDS_PROPERTY = "_xyz_skip_checks"
 POSITION_TOLERANCE = 1e-3  # Angstrom
 
 _BOND_ORDERS = {
@@ -166,6 +168,7 @@ def model_from_mol(mol) -> EditorModel:
     model = EditorModel(
         elements=elements, positions=positions, bonds=bonds, name="structure", atom_data=atom_data_of(mol)
     )
+    model.orders_unknown = bool(mol.HasProp(UNKNOWN_BONDS_PROPERTY))
     record = cell_record(mol)
     if record is not None:
         model.cell, model.pbc = record.lattice, record.pbc
@@ -222,6 +225,35 @@ def structure_of(mol) -> HostStructure:
     )
 
 
+def share(context, mol) -> None:
+    """Make *mol* the host's molecule and tell it whether bond orders are unknown.
+
+    The host then offers no 3D optimization, as for an XYZ file read without them. A
+    molecule without the mark only takes back what a marked one before it set.
+    """
+    window = context.get_main_window()
+    known = getattr(window, "is_xyz_derived", False)
+    if window is not None and mol is not None:
+        before = context.current_molecule
+        if mol.HasProp(UNKNOWN_BONDS_PROPERTY):
+            window.is_xyz_derived = True
+        elif before is not None and before.HasProp(UNKNOWN_BONDS_PROPERTY):
+            window.is_xyz_derived = False
+    context.current_molecule = mol
+    if getattr(window, "is_xyz_derived", False) != known and hasattr(
+        context, "set_3d_features_enabled"
+    ):
+        context.set_3d_features_enabled(True)  # the host sets its buttons only here
+
+
+def _mark(mol, unknown: bool):
+    if unknown:
+        mol.SetIntProp(UNKNOWN_BONDS_PROPERTY, 1)
+    elif mol.HasProp(UNKNOWN_BONDS_PROPERTY):
+        mol.ClearProp(UNKNOWN_BONDS_PROPERTY)
+    return mol
+
+
 def without_bonds(mol):
     """A copy of *mol* with every bond removed, for a bond-free display."""
     if mol is None or mol.GetNumBonds() == 0:
@@ -229,7 +261,7 @@ def without_bonds(mol):
     editable = Chem.RWMol(mol)
     for bond in list(editable.GetBonds())[::-1]:
         editable.RemoveBond(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx())
-    return editable.GetMol()
+    return _mark(editable.GetMol(), True)
 
 
 def mol_from_model(model: EditorModel, source_mol=None):
@@ -252,8 +284,9 @@ def mol_from_model(model: EditorModel, source_mol=None):
                 if known != wanted:
                     _set_atom_data(atom, wanted)
             mol.SetProp(CELL_PROPERTY, cell_property_value(model.cell, model.pbc))
-            return mol
-    return _build_mol(display.elements, display.cart, model.display_bonds(display), model.cell, data, model.pbc)
+            return _mark(mol, model.orders_unknown)
+    mol = _build_mol(display.elements, display.cart, model.display_bonds(display), model.cell, data, model.pbc)
+    return _mark(mol, model.orders_unknown)
 
 
 def _set_positions(mol, cart) -> None:
@@ -313,4 +346,5 @@ def mol_from_supercell(model: EditorModel, repeats, tiled=None):
     elements, cart, bonds = model.supercell(repeats) if tiled is None else tiled
     data = model.data_of(model.generated().source)
     copies = len(elements) // max(1, len(data))
-    return _build_mol(elements, cart, bonds, model.supercell_lattice(repeats), data * copies, model.pbc)
+    mol = _build_mol(elements, cart, bonds, model.supercell_lattice(repeats), data * copies, model.pbc)
+    return _mark(mol, model.orders_unknown)
