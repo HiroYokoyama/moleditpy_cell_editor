@@ -240,7 +240,9 @@ def share(context, mol) -> None:
         elif before is not None and before.HasProp(UNKNOWN_BONDS_PROPERTY):
             window.is_xyz_derived = False
     context.current_molecule = mol
-    if getattr(window, "is_xyz_derived", False) != known:
+    if getattr(window, "is_xyz_derived", False) != known and hasattr(
+        context, "set_3d_features_enabled"
+    ):
         context.set_3d_features_enabled(True)  # the host sets its buttons only here
 
 
