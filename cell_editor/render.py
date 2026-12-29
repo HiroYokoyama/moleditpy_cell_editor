@@ -22,7 +22,7 @@ import time
 import numpy as np
 import pyvista as pv
 
-from . import elements3d, geometry
+from . import elements3d, geometry, host
 
 ACTOR_PREFIX = "cell_editor"
 BOX_LINE_NAME = ACTOR_PREFIX + "_box_line_{}"
@@ -178,7 +178,7 @@ class HostScene:
         context = self.context
         if context is not None:
             try:
-                context.current_molecule = mol
+                host.share(context, mol)
             except Exception:
                 pass
         self.refresh_overlays()

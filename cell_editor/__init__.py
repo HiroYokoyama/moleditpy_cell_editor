@@ -12,7 +12,7 @@ the layout as it is.  The menu action toggles the panel.
 """
 
 PLUGIN_NAME = "Cell Editor"
-PLUGIN_VERSION = "0.6.0"
+PLUGIN_VERSION = "0.6.1"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Edit the current molecule as a crystal: cell parameters, space-group "
@@ -170,7 +170,7 @@ def _apply_loaded_state(context) -> None:
         return
     if kind == "full" and any(key in _pending_state for key in _DISPLAY_KEYS):
         mol = host.mol_from_model(model)
-        context.current_molecule = mol
+        host.share(context, mol)
         _pending_state = {k: v for k, v in _pending_state.items() if k not in _DISPLAY_KEYS}
     try:
         mol.SetProp(host.CELL_PROPERTY, host.cell_property_value(model.cell, model.pbc))

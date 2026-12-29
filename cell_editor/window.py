@@ -738,6 +738,7 @@ class CellEditorPanel(QWidget):
                 # MoleditPy holds the display copy without bonds.
                 if model.space_group == 1 and loaded.elements == model.elements:
                     loaded.bonds = list(model.bonds)
+                    loaded.orders_unknown = model.orders_unknown
                 else:
                     loaded.detect_bonds()
             if loaded.elements == model.elements:
@@ -866,7 +867,7 @@ class CellEditorPanel(QWidget):
             return
         self._sync_from_host()
         mol = host.mol_from_model(self.model, source_mol=self._source_mol)
-        self.context.current_molecule = mol
+        host.share(self.context, mol)
         self._remember_host(mol)
         self._source_mol = mol
         if not self._bonds_shown():
